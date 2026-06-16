@@ -11,8 +11,16 @@ describe("schedule_cron", () => {
          expect(isValidCron("0 0 1 1 *")).toBe(true);
       });
 
-      it("accepts a 6-field expression with seconds", () => {
-         expect(isValidCron("0 0 2 * * *")).toBe(true);
+      it("accepts @-macros (minute-precise)", () => {
+         expect(isValidCron("@hourly")).toBe(true);
+         expect(isValidCron("@daily")).toBe(true);
+      });
+
+      it("rejects 6-field (seconds-precision) expressions the poller can't honor", () => {
+         // Parseable by cron-parser, but the minute-grained ticker can't deliver
+         // seconds precision, so we reject rather than silently round it away.
+         expect(isValidCron("0 0 2 * * *")).toBe(false);
+         expect(isValidCron("*/30 * * * * *")).toBe(false);
       });
 
       it("rejects out-of-range, garbage, and empty input", () => {

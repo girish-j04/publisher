@@ -34,7 +34,7 @@ import {
 } from "./instrumentation";
 import { logger, loggerMiddleware } from "./logger";
 
-import { getMemoryGovernorConfig } from "./config";
+import { getMemoryGovernorConfig, getSchedulerConfig } from "./config";
 import { setFilterDeprecationHeaders } from "./filter_deprecation";
 import { checkHeapConfiguration } from "./heap_check";
 import { queryConcurrency } from "./query_concurrency";
@@ -47,6 +47,7 @@ import { EnvironmentStore } from "./service/environment_store";
 import { ManifestService } from "./service/manifest_service";
 import { MaterializationService } from "./service/materialization_service";
 import { ScheduleService } from "./service/schedule_service";
+import { ScheduleTicker } from "./service/schedule_ticker";
 import { normalizeQueryArray } from "./query_param_utils";
 import { PackageMemoryGovernor } from "./service/package_memory_governor";
 import { assertSafePackageName, safeJoinUnderRoot } from "./path_safety";
@@ -224,6 +225,13 @@ const scheduleService = new ScheduleService(
    materializationService,
 );
 const scheduleController = new ScheduleController(scheduleService);
+// In-process scheduler ticker (F5). Constructed eagerly so a malformed
+// PUBLISHER_SCHEDULER_* value fails loudly at boot (getSchedulerConfig throws);
+// actually started below, after env init, and only when enabled + not under test.
+const schedulerConfig = getSchedulerConfig();
+const scheduleTicker = new ScheduleTicker(scheduleService, {
+   intervalMs: schedulerConfig.intervalMs,
+});
 const manifestController = new ManifestController(
    environmentStore,
    manifestService,
@@ -2022,6 +2030,25 @@ mainServer.listen(PUBLISHER_PORT, PUBLISHER_HOST, async () => {
    // EnvironmentStore in-place path (see `loadEnvironmentIntoDisk`), so the
    // chokidar watcher will see edits to your source repo and fan them out
    // to any connected SSE clients.
+   // Start the schedule ticker once env initialization has settled (the DB
+   // schema must exist before the first poll). Disabled under NODE_ENV=test so
+   // the unit/E2E suites — which import this module — stay deterministic and
+   // drive the ticker directly. The kill switch (PUBLISHER_SCHEDULER_ENABLED)
+   // keeps extra replicas passive in the single-worker design.
+   if (schedulerConfig.enabled && process.env.NODE_ENV !== "test") {
+      try {
+         await environmentStore.finishedInitialization;
+         scheduleTicker.start();
+      } catch (error) {
+         logger.error("Failed to start schedule ticker", { error });
+      }
+   } else {
+      logger.info("Schedule ticker not started", {
+         enabled: schedulerConfig.enabled,
+         nodeEnv: process.env.NODE_ENV,
+      });
+   }
+
    const watchEnvList = (process.env.PUBLISHER_WATCH || "")
       .split(",")
       .map((s) => s.trim())

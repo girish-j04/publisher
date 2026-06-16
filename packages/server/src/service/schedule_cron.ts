@@ -31,9 +31,16 @@ export function isValidTimezone(timezone: string): boolean {
 }
 
 /**
- * True if `expression` is a cron expression cron-parser can parse (5-field, or
- * 6-field with a leading seconds column). Out-of-range fields and unparseable
- * input return false.
+ * True if `expression` is a cron expression the scheduler can honor.
+ *
+ * Accepts standard 5-field crons (`m h dom mon dow`) and `@`-macros
+ * (`@hourly`, `@daily`, …) — both minute-precise. **Rejects 6-field crons**
+ * (those carrying a leading seconds column): the ticker polls at a
+ * minute-or-coarser cadence, so a seconds field implies a sub-minute precision
+ * we cannot deliver. Rejecting it here (a 400 at the API) makes the contract
+ * — "we honor minute-precision cron" — explicit rather than silently accepting
+ * a precision the poller would round away. Out-of-range fields and unparseable
+ * input also return false.
  */
 export function isValidCron(expression: string): boolean {
    if (!expression || typeof expression !== "string") {
@@ -41,10 +48,16 @@ export function isValidCron(expression: string): boolean {
    }
    try {
       CronExpressionParser.parse(expression);
-      return true;
    } catch {
       return false;
    }
+   // Macros (single `@…` token) and 5-field crons are fine; a 6th field is the
+   // seconds column, which we deliberately don't support.
+   const trimmed = expression.trim();
+   if (!trimmed.startsWith("@") && trimmed.split(/\s+/).length >= 6) {
+      return false;
+   }
+   return true;
 }
 
 /**

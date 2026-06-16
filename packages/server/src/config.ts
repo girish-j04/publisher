@@ -345,6 +345,49 @@ export const getMaxConcurrentQueries = (): number => {
    return raw;
 };
 
+/**
+ * Tunables for the in-process schedule ticker (F5). The ticker polls the
+ * schedules table on `intervalMs` for due rows and fires each one's action.
+ *
+ * `enabled` is the operational kill switch: when false the ticker never
+ * starts, so schedules stop firing automatically (manual `?action=run`
+ * still works). This is the single-worker design the team ratified — there
+ * is no distributed lease, so the kill switch is also how you'd stand a
+ * second replica down to a passive role if that assumption is ever revisited.
+ */
+export interface SchedulerConfig {
+   /** When false, the ticker is never started — no automatic firing. */
+   enabled: boolean;
+   /** Poll cadence in milliseconds. */
+   intervalMs: number;
+}
+
+const DEFAULT_SCHEDULER_INTERVAL_MS = 30_000;
+const MIN_SCHEDULER_INTERVAL_MS = 1_000;
+
+/**
+ * Resolve the schedule-ticker settings from environment variables.
+ *
+ * Reads `PUBLISHER_SCHEDULER_ENABLED` (default true) and
+ * `PUBLISHER_SCHEDULER_INTERVAL_MS` (default {@link DEFAULT_SCHEDULER_INTERVAL_MS},
+ * floored at {@link MIN_SCHEDULER_INTERVAL_MS}). Mirrors the loud-failure
+ * stance of {@link getMemoryGovernorConfig}: a malformed value throws at
+ * startup so a typo in a k8s manifest surfaces immediately rather than
+ * silently mis-pacing or disabling the scheduler.
+ */
+export const getSchedulerConfig = (): SchedulerConfig => {
+   const enabled = parseBoolEnv("PUBLISHER_SCHEDULER_ENABLED") ?? true;
+   const intervalMs =
+      parseIntEnv("PUBLISHER_SCHEDULER_INTERVAL_MS") ??
+      DEFAULT_SCHEDULER_INTERVAL_MS;
+   if (intervalMs < MIN_SCHEDULER_INTERVAL_MS) {
+      throw new Error(
+         `PUBLISHER_SCHEDULER_INTERVAL_MS must be >= ${MIN_SCHEDULER_INTERVAL_MS} (got ${intervalMs})`,
+      );
+   }
+   return { enabled, intervalMs };
+};
+
 function substituteEnvVars(value: string): string {
    const envVarPattern = /\$\{([A-Z_][A-Z0-9_]*)\}/g;
 

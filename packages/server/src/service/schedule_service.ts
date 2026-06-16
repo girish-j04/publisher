@@ -145,6 +145,16 @@ export class ScheduleService {
       return schedule;
    }
 
+   /**
+    * Schedules eligible to fire at `now` (enabled, non-null `nextRunAt <= now`),
+    * soonest-first. This is the query the F5 ticker polls each tick; it spans
+    * every environment, so the ticker resolves each schedule's environment name
+    * from its `environmentId` when dispatching.
+    */
+   listDueSchedules(now: Date, limit?: number): Promise<Schedule[]> {
+      return this.repository.listDueSchedules(now, limit);
+   }
+
    // ==================== MUTATIONS ====================
 
    async createSchedule(
@@ -301,6 +311,84 @@ export class ScheduleService {
    ): Promise<Materialization> {
       const schedule = await this.getSchedule(environmentName, scheduleId);
       return this.triggerMaterialization(environmentName, schedule);
+   }
+
+   /**
+    * Fire a due schedule from the ticker, then advance its `nextRunAt`.
+    *
+    * Unlike {@link runScheduleNow}, this is the *automatic* path:
+    *  - It resolves the environment name from the schedule's `environmentId`
+    *    (the ticker polls across all environments, so it only has the id).
+    *  - It is **non-throwing** — the dispatch outcome is already recorded on
+    *    the schedule by {@link triggerMaterialization} (SUCCESS / SKIPPED /
+    *    FAILED), so a conflict or failure here is expected operation, not a
+    *    ticker error. We swallow so one bad schedule never stalls the tick.
+    *  - It **always advances** `nextRunAt` to the next occurrence strictly
+    *    after `now`, regardless of outcome. This is the run-once / no-backfill
+    *    contract: an overdue schedule fires once and jumps to the next *future*
+    *    occurrence rather than replaying every missed interval, and a
+    *    perpetually-conflicting or failing schedule never tight-loops the
+    *    ticker by staying due every tick.
+    *
+    * `now` is the tick's clock, threaded through so a tick is deterministic and
+    * the advance is measured from the same instant the due-query used.
+    */
+   async fireDueSchedule(
+      schedule: Schedule,
+      now: Date = new Date(),
+   ): Promise<void> {
+      // Defensive: the ticker only passes enabled, due rows, but never fire a
+      // disabled schedule if called directly.
+      if (!schedule.enabled) {
+         return;
+      }
+
+      const environment = await this.repository.getEnvironmentById(
+         schedule.environmentId,
+      );
+      if (!environment) {
+         // The environment was deleted out from under the schedule (its
+         // cascade should have removed this row). Advance anyway so we don't
+         // re-select it every tick, and log so the orphan is visible.
+         logger.warn("Scheduler: skipping schedule with missing environment", {
+            scheduleId: schedule.id,
+            environmentId: schedule.environmentId,
+         });
+         await this.advanceNextRun(schedule, now);
+         return;
+      }
+
+      try {
+         await this.triggerMaterialization(environment.name, schedule);
+      } catch {
+         // Outcome already recorded on the schedule by triggerMaterialization;
+         // the ticker treats SKIPPED/FAILED as normal and keeps going.
+      } finally {
+         await this.advanceNextRun(schedule, now);
+      }
+   }
+
+   /**
+    * Recompute `nextRunAt` to the next occurrence strictly after `now` and
+    * persist it. Used by the ticker after a fire. Never throws on a bad
+    * stored cron (the service validates on write, so this is defensive): it
+    * logs and leaves `nextRunAt` as-is, which the ticker tolerates.
+    */
+   private async advanceNextRun(schedule: Schedule, now: Date): Promise<void> {
+      try {
+         const nextRunAt = computeNextRun(
+            schedule.cron,
+            schedule.timezone,
+            now,
+         );
+         await this.repository.updateSchedule(schedule.id, { nextRunAt });
+      } catch (err) {
+         logger.error("Scheduler: failed to advance nextRunAt", {
+            scheduleId: schedule.id,
+            cron: schedule.cron,
+            error: err instanceof Error ? err.message : String(err),
+         });
+      }
    }
 
    /**

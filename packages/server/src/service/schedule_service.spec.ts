@@ -581,4 +581,174 @@ describe("ScheduleService", () => {
          expect(result.id).toBe("mat-9");
       });
    });
+
+   // ==================== TICKER: listDueSchedules ====================
+
+   describe("listDueSchedules", () => {
+      it("passes through to the repository", async () => {
+         const now = new Date("2026-03-10T12:00:00.000Z");
+         const due = [makeSchedule()];
+         ctx.repository.listDueSchedules.resolves(due);
+
+         const result = await ctx.service.listDueSchedules(now, 50);
+
+         expect(result).toEqual(due);
+         expect(ctx.repository.listDueSchedules.calledWith(now, 50)).toBe(true);
+      });
+   });
+
+   // ==================== TICKER: fireDueSchedule ====================
+
+   describe("fireDueSchedule", () => {
+      const now = new Date("2026-03-10T12:00:00.000Z");
+
+      beforeEach(() => {
+         // The ticker only has the environmentId; resolve it to a name.
+         ctx.repository.getEnvironmentById.resolves({
+            id: "proj-1",
+            name: "my-environment",
+            path: "/test",
+            createdAt: new Date(),
+            updatedAt: new Date(),
+         });
+      });
+
+      /** Pull the updateSchedule call that carried the nextRunAt advance. */
+      function advanceUpdate() {
+         return ctx.repository.updateSchedule
+            .getCalls()
+            .map((c) => c.args[1])
+            .find((u) => "nextRunAt" in u);
+      }
+
+      it("fires the target package and advances nextRunAt on success", async () => {
+         const schedule = makeSchedule({
+            action: { type: "materialize", forceRefresh: true },
+         });
+         ctx.materializationService.createMaterialization.resolves(
+            makeMaterialization({ id: "mat-9", status: "PENDING" }),
+         );
+         ctx.materializationService.startMaterialization.resolves(
+            makeMaterialization({ id: "mat-9", status: "RUNNING" }),
+         );
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         // Dispatched against the resolved env name + target package.
+         expect(
+            ctx.materializationService.createMaterialization.calledWith(
+               "my-environment",
+               "pkg",
+               { forceRefresh: true, autoLoadManifest: undefined },
+            ),
+         ).toBe(true);
+         // SUCCESS recorded.
+         const recorded = ctx.repository.updateSchedule
+            .getCalls()
+            .map((c) => c.args[1])
+            .find((u) => u.lastRunStatus !== undefined);
+         expect(recorded?.lastRunStatus).toBe("SUCCESS");
+         // nextRunAt advanced to a future instant.
+         const advance = advanceUpdate();
+         expect(advance?.nextRunAt).toBeInstanceOf(Date);
+         expect((advance!.nextRunAt as Date).getTime()).toBeGreaterThan(
+            now.getTime(),
+         );
+      });
+
+      it("advances nextRunAt even when the fire is SKIPPED (conflict)", async () => {
+         const schedule = makeSchedule();
+         ctx.materializationService.createMaterialization.rejects(
+            new MaterializationConflictError("already active"),
+         );
+
+         // Must not throw out of the ticker path.
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         const skipped = ctx.repository.updateSchedule
+            .getCalls()
+            .map((c) => c.args[1])
+            .find((u) => u.lastRunStatus !== undefined);
+         expect(skipped?.lastRunStatus).toBe("SKIPPED");
+         expect(advanceUpdate()?.nextRunAt).toBeInstanceOf(Date);
+      });
+
+      it("advances nextRunAt even when the fire FAILS", async () => {
+         const schedule = makeSchedule();
+         ctx.materializationService.createMaterialization.rejects(
+            new Error("boom"),
+         );
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         const failed = ctx.repository.updateSchedule
+            .getCalls()
+            .map((c) => c.args[1])
+            .find((u) => u.lastRunStatus !== undefined);
+         expect(failed?.lastRunStatus).toBe("FAILED");
+         expect(advanceUpdate()?.nextRunAt).toBeInstanceOf(Date);
+      });
+
+      it("does not backfill: advances past now, not by one interval", async () => {
+         // Overdue by hours; cron fires every 5 min. The advance is the next
+         // occurrence strictly after now — a single jump, not a replay.
+         const schedule = makeSchedule({
+            cron: "*/5 * * * *",
+            timezone: "UTC",
+            nextRunAt: new Date("2026-03-10T08:00:00.000Z"),
+         });
+         ctx.materializationService.createMaterialization.resolves(
+            makeMaterialization({ status: "PENDING" }),
+         );
+         ctx.materializationService.startMaterialization.resolves(
+            makeMaterialization({ status: "RUNNING" }),
+         );
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         // now = 12:00:00 → next */5 occurrence is 12:05:00, not 08:05:00.
+         expect((advanceUpdate()!.nextRunAt as Date).toISOString()).toBe(
+            "2026-03-10T12:05:00.000Z",
+         );
+      });
+
+      it("fires only once per due schedule", async () => {
+         const schedule = makeSchedule();
+         ctx.materializationService.createMaterialization.resolves(
+            makeMaterialization({ status: "PENDING" }),
+         );
+         ctx.materializationService.startMaterialization.resolves(
+            makeMaterialization({ status: "RUNNING" }),
+         );
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         expect(
+            ctx.materializationService.createMaterialization.callCount,
+         ).toBe(1);
+      });
+
+      it("skips firing when the environment is gone but still advances", async () => {
+         ctx.repository.getEnvironmentById.resolves(null);
+         const schedule = makeSchedule();
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         expect(ctx.materializationService.createMaterialization.called).toBe(
+            false,
+         );
+         expect(advanceUpdate()?.nextRunAt).toBeInstanceOf(Date);
+      });
+
+      it("does nothing for a disabled schedule", async () => {
+         const schedule = makeSchedule({ enabled: false });
+
+         await ctx.service.fireDueSchedule(schedule, now);
+
+         expect(ctx.materializationService.createMaterialization.called).toBe(
+            false,
+         );
+         expect(ctx.repository.updateSchedule.called).toBe(false);
+      });
+   });
 });
