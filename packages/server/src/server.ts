@@ -40,11 +40,13 @@ import { checkHeapConfiguration } from "./heap_check";
 import { queryConcurrency } from "./query_concurrency";
 import { ManifestController } from "./controller/manifest.controller";
 import { MaterializationController } from "./controller/materialization.controller";
+import { ScheduleController } from "./controller/schedule.controller";
 import { initializeMcpServer } from "./mcp/server";
 import { registerLegacyRoutes } from "./server-old";
 import { EnvironmentStore } from "./service/environment_store";
 import { ManifestService } from "./service/manifest_service";
 import { MaterializationService } from "./service/materialization_service";
+import { ScheduleService } from "./service/schedule_service";
 import { normalizeQueryArray } from "./query_param_utils";
 import { PackageMemoryGovernor } from "./service/package_memory_governor";
 import { assertSafePackageName, safeJoinUnderRoot } from "./path_safety";
@@ -217,6 +219,11 @@ const materializationService = new MaterializationService(
 const materializationController = new MaterializationController(
    materializationService,
 );
+const scheduleService = new ScheduleService(
+   environmentStore,
+   materializationService,
+);
+const scheduleController = new ScheduleController(scheduleService);
 const manifestController = new ManifestController(
    environmentStore,
    manifestService,
@@ -1761,6 +1768,124 @@ app.delete(
             req.params.environmentName,
             req.params.packageName,
             req.params.materializationId,
+         );
+         res.status(204).send();
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+// ==================== SCHEDULE ROUTES ====================
+
+app.post(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.createSchedule(
+            req.params.environmentName,
+            req.params.packageName,
+            req.body || {},
+         );
+         res.status(201).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.get(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules`,
+   async (req, res) => {
+      try {
+         const limit = req.query.limit
+            ? parseInt(req.query.limit as string, 10)
+            : undefined;
+         const offset = req.query.offset
+            ? parseInt(req.query.offset as string, 10)
+            : undefined;
+         const schedules = await scheduleController.listSchedules(
+            req.params.environmentName,
+            req.params.packageName,
+            { limit, offset },
+         );
+         res.status(200).json(schedules);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.get(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.getSchedule(
+            req.params.environmentName,
+            req.params.packageName,
+            req.params.scheduleId,
+         );
+         res.status(200).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.patch(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.updateSchedule(
+            req.params.environmentName,
+            req.params.packageName,
+            req.params.scheduleId,
+            req.body || {},
+         );
+         res.status(200).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.post(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const action = req.query.action;
+         if (action === "run") {
+            const materialization = await scheduleController.runScheduleNow(
+               req.params.environmentName,
+               req.params.packageName,
+               req.params.scheduleId,
+            );
+            res.status(202).json(materialization);
+         } else {
+            throw new BadRequestError(
+               `Unsupported action '${String(action ?? "")}'. Expected 'run'.`,
+            );
+         }
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.delete(
+   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         await scheduleController.deleteSchedule(
+            req.params.environmentName,
+            req.params.packageName,
+            req.params.scheduleId,
          );
          res.status(204).send();
       } catch (error) {
