@@ -1,0 +1,384 @@
+import {
+   BadRequestError,
+   MaterializationConflictError,
+   ScheduleConflictError,
+   ScheduleNotFoundError,
+} from "../errors";
+import { logger } from "../logger";
+import {
+   Materialization,
+   ResourceRepository,
+   Schedule,
+   ScheduleAction,
+   ScheduleRunStatus,
+   UpdateScheduleInput,
+} from "../storage/DatabaseInterface";
+import { DuplicateScheduleNameError } from "../storage/duckdb/ScheduleRepository";
+import { EnvironmentStore } from "./environment_store";
+import { MaterializationService } from "./materialization_service";
+import { resolveEnvironmentId } from "./resolve_environment";
+import { computeNextRun, isValidCron, isValidTimezone } from "./schedule_cron";
+
+/**
+ * User-supplied fields for creating a schedule. `nextRunAt` and the `lastRun*`
+ * bookkeeping are derived/maintained by the service, never set by a caller.
+ */
+export interface CreateScheduleParams {
+   name: string;
+   cron: string;
+   /** IANA zone the cron is interpreted in. Defaults to "UTC" when omitted. */
+   timezone?: string;
+   /** Defaults to true. A disabled schedule is created with a null nextRunAt. */
+   enabled?: boolean;
+   /** Defaults to `{ type: "materialize" }`. */
+   action?: ScheduleAction;
+}
+
+/**
+ * Partial edit to a schedule. Every field is optional; only provided fields
+ * change. `nextRunAt` is recomputed as a side effect of cron/timezone/enabled
+ * edits (see {@link ScheduleService.updateSchedule}) — it is not directly
+ * settable here.
+ */
+export interface UpdateScheduleParams {
+   name?: string;
+   cron?: string;
+   timezone?: string;
+   enabled?: boolean;
+   action?: ScheduleAction;
+}
+
+/**
+ * Validate and normalize a schedule action. Today the only supported action is
+ * a package materialization; the optional flags mirror
+ * `MaterializationService.createMaterialization` options. Unknown action types
+ * and non-boolean flags are rejected as 400s rather than silently coerced.
+ */
+function normalizeAction(action?: ScheduleAction): ScheduleAction {
+   if (!action) {
+      return { type: "materialize" };
+   }
+   if (action.type !== "materialize") {
+      throw new BadRequestError(
+         `Unsupported schedule action type: ${String(action.type)}`,
+      );
+   }
+   const normalized: ScheduleAction = { type: "materialize" };
+   if (action.forceRefresh !== undefined) {
+      if (typeof action.forceRefresh !== "boolean") {
+         throw new BadRequestError("action.forceRefresh must be a boolean");
+      }
+      normalized.forceRefresh = action.forceRefresh;
+   }
+   if (action.autoLoadManifest !== undefined) {
+      if (typeof action.autoLoadManifest !== "boolean") {
+         throw new BadRequestError("action.autoLoadManifest must be a boolean");
+      }
+      normalized.autoLoadManifest = action.autoLoadManifest;
+   }
+   return normalized;
+}
+
+/**
+ * Business logic for package schedules: CRUD with validation, authoritative
+ * `nextRunAt` maintenance, and manual "run now" dispatch.
+ *
+ * A schedule is a recurring trigger scoped to one (environment, package) that
+ * fires a {@link ScheduleAction} on a cron cadence. This service owns the
+ * single source of truth for *when* a schedule next fires — `nextRunAt` is
+ * always derived here from the cron + timezone via {@link computeNextRun}, so
+ * the F5 ticker only ever has to read it, never recompute on the read path.
+ *
+ * All validation lives at this layer (not the controller) so every entry
+ * point — REST today, the ticker's run dispatch, and any future declarative
+ * config loader — goes through the same gates.
+ */
+export class ScheduleService {
+   constructor(
+      private environmentStore: EnvironmentStore,
+      private materializationService: MaterializationService,
+   ) {}
+
+   private get repository(): ResourceRepository {
+      return this.environmentStore.storageManager.getRepository();
+   }
+
+   // ==================== QUERIES ====================
+
+   async listSchedules(
+      environmentName: string,
+      packageName: string,
+      options?: { limit?: number; offset?: number },
+   ): Promise<Schedule[]> {
+      const environmentId = await this.resolveEnvironmentId(environmentName);
+      return this.repository.listSchedules(environmentId, packageName, options);
+   }
+
+   /**
+    * Fetch a single schedule, enforcing that it belongs to the requested
+    * (environment, package). A schedule under a different package reads as
+    * "not found" rather than leaking its existence.
+    */
+   async getSchedule(
+      environmentName: string,
+      packageName: string,
+      scheduleId: string,
+   ): Promise<Schedule> {
+      const environmentId = await this.resolveEnvironmentId(environmentName);
+      const schedule = await this.repository.getScheduleById(scheduleId);
+      if (
+         !schedule ||
+         schedule.environmentId !== environmentId ||
+         schedule.packageName !== packageName
+      ) {
+         throw new ScheduleNotFoundError(
+            `Schedule ${scheduleId} not found for package ${packageName}`,
+         );
+      }
+      return schedule;
+   }
+
+   // ==================== MUTATIONS ====================
+
+   async createSchedule(
+      environmentName: string,
+      packageName: string,
+      params: CreateScheduleParams,
+   ): Promise<Schedule> {
+      const environmentId = await this.resolveEnvironmentId(environmentName);
+
+      // Verify the package exists (throws PackageNotFoundError -> 404).
+      const environment = await this.environmentStore.getEnvironment(
+         environmentName,
+         false,
+      );
+      await environment.getPackage(packageName, false);
+
+      const name = (params.name ?? "").trim();
+      if (!name) {
+         throw new BadRequestError("Schedule name is required");
+      }
+      if (!isValidCron(params.cron)) {
+         throw new BadRequestError(
+            `Invalid cron expression: ${String(params.cron)}`,
+         );
+      }
+      const timezone = params.timezone ?? "UTC";
+      if (!isValidTimezone(timezone)) {
+         throw new BadRequestError(`Invalid timezone: ${timezone}`);
+      }
+      const action = normalizeAction(params.action);
+      const enabled = params.enabled ?? true;
+
+      // Only an enabled schedule gets a next run; a disabled one is dormant
+      // until re-enabled (which recomputes nextRunAt).
+      const nextRunAt = enabled
+         ? computeNextRun(params.cron, timezone, new Date())
+         : null;
+
+      try {
+         return await this.repository.createSchedule({
+            environmentId,
+            packageName,
+            name,
+            cron: params.cron,
+            timezone,
+            enabled,
+            action,
+            nextRunAt,
+         });
+      } catch (err) {
+         throw this.translateDuplicate(err, name, packageName);
+      }
+   }
+
+   async updateSchedule(
+      environmentName: string,
+      packageName: string,
+      scheduleId: string,
+      params: UpdateScheduleParams,
+   ): Promise<Schedule> {
+      const existing = await this.getSchedule(
+         environmentName,
+         packageName,
+         scheduleId,
+      );
+
+      const updates: UpdateScheduleInput = {};
+
+      if (params.name !== undefined) {
+         const name = params.name.trim();
+         if (!name) {
+            throw new BadRequestError("Schedule name cannot be empty");
+         }
+         updates.name = name;
+      }
+      if (params.cron !== undefined) {
+         if (!isValidCron(params.cron)) {
+            throw new BadRequestError(
+               `Invalid cron expression: ${params.cron}`,
+            );
+         }
+         updates.cron = params.cron;
+      }
+      if (params.timezone !== undefined) {
+         if (!isValidTimezone(params.timezone)) {
+            throw new BadRequestError(`Invalid timezone: ${params.timezone}`);
+         }
+         updates.timezone = params.timezone;
+      }
+      if (params.action !== undefined) {
+         updates.action = normalizeAction(params.action);
+      }
+      if (params.enabled !== undefined) {
+         updates.enabled = params.enabled;
+      }
+
+      // Recompute the authoritative nextRunAt as a side effect of cadence or
+      // enablement edits. A plain rename/action edit leaves the existing
+      // schedule untouched so we don't shift the next firing.
+      const effectiveEnabled = params.enabled ?? existing.enabled;
+      const effectiveCron = updates.cron ?? existing.cron;
+      const effectiveTimezone = updates.timezone ?? existing.timezone;
+      const cadenceChanged =
+         updates.cron !== undefined || updates.timezone !== undefined;
+      const turnedOn = params.enabled === true && !existing.enabled;
+
+      if (!effectiveEnabled) {
+         updates.nextRunAt = null;
+      } else if (cadenceChanged || turnedOn) {
+         updates.nextRunAt = computeNextRun(
+            effectiveCron,
+            effectiveTimezone,
+            new Date(),
+         );
+      }
+
+      try {
+         return await this.repository.updateSchedule(existing.id, updates);
+      } catch (err) {
+         throw this.translateDuplicate(
+            err,
+            updates.name ?? existing.name,
+            packageName,
+         );
+      }
+   }
+
+   async deleteSchedule(
+      environmentName: string,
+      packageName: string,
+      scheduleId: string,
+   ): Promise<void> {
+      const schedule = await this.getSchedule(
+         environmentName,
+         packageName,
+         scheduleId,
+      );
+      await this.repository.deleteSchedule(schedule.id);
+   }
+
+   // ==================== RUN NOW ====================
+
+   /**
+    * Manually fire a schedule's action immediately, regardless of its cron or
+    * enabled state. Records the dispatch outcome on the schedule but leaves
+    * `nextRunAt` alone — a manual run is out-of-band and must not shift the
+    * recurring cadence. Surfaces a 409 if the package already has an active
+    * materialization.
+    */
+   async runScheduleNow(
+      environmentName: string,
+      packageName: string,
+      scheduleId: string,
+   ): Promise<Materialization> {
+      const schedule = await this.getSchedule(
+         environmentName,
+         packageName,
+         scheduleId,
+      );
+      return this.triggerMaterialization(environmentName, schedule);
+   }
+
+   /**
+    * Create + start a materialization for the schedule's action and record the
+    * dispatch outcome (SUCCESS / SKIPPED / FAILED) on the schedule. The status
+    * reflects the *dispatch*, not the eventual build result — materializations
+    * run in the background, so we can only know whether the run was kicked off,
+    * skipped due to an active build, or failed to start.
+    *
+    * Rethrows so callers can react: the REST run-now path maps the error to an
+    * HTTP status; the F5 ticker will wrap this in a non-throwing catch.
+    */
+   private async triggerMaterialization(
+      environmentName: string,
+      schedule: Schedule,
+   ): Promise<Materialization> {
+      const ranAt = new Date();
+      try {
+         const created =
+            await this.materializationService.createMaterialization(
+               environmentName,
+               schedule.packageName,
+               {
+                  forceRefresh: schedule.action.forceRefresh,
+                  autoLoadManifest: schedule.action.autoLoadManifest,
+               },
+            );
+         const started = await this.materializationService.startMaterialization(
+            environmentName,
+            schedule.packageName,
+            created.id,
+         );
+         await this.recordRun(schedule.id, ranAt, "SUCCESS", created.id);
+         return started;
+      } catch (err) {
+         const status: ScheduleRunStatus =
+            err instanceof MaterializationConflictError ? "SKIPPED" : "FAILED";
+         await this.recordRun(schedule.id, ranAt, status);
+         if (status === "FAILED") {
+            logger.error("Schedule run failed to dispatch", {
+               scheduleId: schedule.id,
+               packageName: schedule.packageName,
+               error: err instanceof Error ? err.message : String(err),
+            });
+         }
+         throw err;
+      }
+   }
+
+   private async recordRun(
+      scheduleId: string,
+      ranAt: Date,
+      status: ScheduleRunStatus,
+      materializationId?: string,
+   ): Promise<void> {
+      const updates: UpdateScheduleInput = {
+         lastRunAt: ranAt,
+         lastRunStatus: status,
+      };
+      if (materializationId !== undefined) {
+         updates.lastMaterializationId = materializationId;
+      }
+      await this.repository.updateSchedule(scheduleId, updates);
+   }
+
+   // ==================== HELPERS ====================
+
+   private translateDuplicate(
+      err: unknown,
+      name: string,
+      packageName: string,
+   ): unknown {
+      if (err instanceof DuplicateScheduleNameError) {
+         return new ScheduleConflictError(
+            `A schedule named '${name}' already exists for package '${packageName}'`,
+         );
+      }
+      return err;
+   }
+
+   private resolveEnvironmentId(environmentName: string): Promise<string> {
+      return resolveEnvironmentId(this.repository, environmentName);
+   }
+}
