@@ -307,6 +307,27 @@ describe("Schedule REST API (E2E)", () => {
             >;
             expect(materialization.id).toBeDefined();
             expect(materialization.status).toBe("RUNNING");
+            // Attribution (F6): a manual run-now is "manual" but carries the
+            // originating schedule id.
+            const meta = materialization.metadata as Record<string, unknown>;
+            expect(meta.triggeredBy).toBe("manual");
+            expect(meta.scheduleId).toBe(scheduleId);
+
+            // Run-history filter: the package's materializations filtered by
+            // this scheduleId include the run; a bogus id matches nothing.
+            const filtered = (await (
+               await fetch(pkgUrl(`/materializations?scheduleId=${scheduleId}`))
+            ).json()) as Record<string, unknown>[];
+            expect(filtered.some((m) => m.id === materialization.id)).toBe(
+               true,
+            );
+
+            const none = (await (
+               await fetch(
+                  pkgUrl(`/materializations?scheduleId=does-not-exist`),
+               )
+            ).json()) as Record<string, unknown>[];
+            expect(none).toHaveLength(0);
 
             // Let the build finish so it doesn't block teardown.
             const terminal = await pollMaterializationTerminal(

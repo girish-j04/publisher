@@ -1690,10 +1690,14 @@ app.get(
          const offset = req.query.offset
             ? parseInt(req.query.offset as string, 10)
             : undefined;
+         const scheduleId =
+            typeof req.query.scheduleId === "string"
+               ? req.query.scheduleId
+               : undefined;
          const builds = await materializationController.listMaterializations(
             req.params.environmentName,
             req.params.packageName,
-            { limit, offset },
+            { limit, offset, scheduleId },
          );
          res.status(200).json(builds);
       } catch (error) {

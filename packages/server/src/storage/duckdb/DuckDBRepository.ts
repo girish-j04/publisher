@@ -164,7 +164,7 @@ export class DuckDBRepository implements ResourceRepository {
    async listMaterializations(
       environmentId: string,
       packageName: string,
-      options?: { limit?: number; offset?: number },
+      options?: { limit?: number; offset?: number; scheduleId?: string },
    ): Promise<Materialization[]> {
       return this.materializationRepo.list(environmentId, packageName, options);
    }

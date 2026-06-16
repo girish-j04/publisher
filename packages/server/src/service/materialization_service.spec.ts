@@ -143,6 +143,22 @@ describe("MaterializationService", () => {
 
          expect(result).toEqual(builds);
       });
+
+      it("passes the scheduleId run-history filter through to the repository", async () => {
+         ctx.repository.listMaterializations.resolves([]);
+
+         await ctx.service.listMaterializations("my-environment", "pkg", {
+            scheduleId: "sched-7",
+            limit: 10,
+         });
+
+         expect(
+            ctx.repository.listMaterializations.calledWith("proj-1", "pkg", {
+               scheduleId: "sched-7",
+               limit: 10,
+            }),
+         ).toBe(true);
+      });
    });
 
    describe("getMaterialization", () => {
@@ -264,15 +280,40 @@ describe("MaterializationService", () => {
          expect(
             (result.metadata as Record<string, unknown>)?.autoLoadManifest,
          ).toBe(true);
-         // Options persist on the INSERT itself; no follow-up update.
+         // Options persist on the INSERT itself; no follow-up update. A direct
+         // create is attributed "manual" by default, with no scheduleId.
          expect(ctx.repository.createMaterialization.calledOnce).toBe(true);
          expect(ctx.repository.createMaterialization.firstCall.args).toEqual([
             "proj-1",
             "pkg",
             "PENDING",
-            { forceRefresh: false, autoLoadManifest: true },
+            {
+               forceRefresh: false,
+               autoLoadManifest: true,
+               triggeredBy: "manual",
+            },
          ]);
          expect(ctx.repository.updateMaterialization.called).toBe(false);
+      });
+
+      it("records schedule attribution in metadata when provided", async () => {
+         (ctx.environmentStore.getEnvironment as sinon.SinonStub).resolves({
+            getPackage: sinon.stub().resolves({}),
+         });
+         ctx.repository.getActiveMaterialization.resolves(null);
+         ctx.repository.createMaterialization.resolves(
+            makeExecution({ status: "PENDING" }),
+         );
+
+         await ctx.service.createMaterialization("my-environment", "pkg", {
+            triggeredBy: "schedule",
+            scheduleId: "sched-42",
+         });
+
+         const metadata = ctx.repository.createMaterialization.firstCall
+            .args[3] as Record<string, unknown>;
+         expect(metadata.triggeredBy).toBe("schedule");
+         expect(metadata.scheduleId).toBe("sched-42");
       });
 
       it("should reject creation when an active materialization exists", async () => {

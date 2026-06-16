@@ -109,6 +109,18 @@ export async function tablePhysicallyExists(
 }
 
 /**
+ * Who initiated a materialization, recorded in its metadata for run-history
+ * attribution (F6):
+ *  - `"schedule"` — fired automatically by the scheduler ticker.
+ *  - `"manual"` — a direct API create, or a manual run-now of a schedule.
+ *
+ * A schedule-originated run (ticker or run-now) additionally carries the
+ * originating `scheduleId` in metadata, so a package's materialization history
+ * can be filtered to one schedule regardless of how each run was triggered.
+ */
+export type MaterializationTrigger = "schedule" | "manual";
+
+/**
  * Allowed execution status transitions. SUCCESS, FAILED, and CANCELLED are
  * terminal — once an execution reaches one of these states it is immutable.
  */
@@ -205,7 +217,7 @@ export class MaterializationService {
    async listMaterializations(
       environmentName: string,
       packageName: string,
-      options?: { limit?: number; offset?: number },
+      options?: { limit?: number; offset?: number; scheduleId?: string },
    ): Promise<Materialization[]> {
       const environmentId = await this.resolveEnvironmentId(environmentName);
       return this.repository.listMaterializations(
@@ -243,7 +255,14 @@ export class MaterializationService {
    async createMaterialization(
       environmentName: string,
       packageName: string,
-      options: { forceRefresh?: boolean; autoLoadManifest?: boolean } = {},
+      options: {
+         forceRefresh?: boolean;
+         autoLoadManifest?: boolean;
+         /** Defaults to "manual". The ticker passes "schedule". */
+         triggeredBy?: MaterializationTrigger;
+         /** Originating schedule id, when this run came from a schedule. */
+         scheduleId?: string;
+      } = {},
    ): Promise<Materialization> {
       const environmentId = await this.resolveEnvironmentId(environmentName);
 
@@ -267,10 +286,18 @@ export class MaterializationService {
          );
       }
 
-      const metadata = {
+      // Attribution travels in metadata alongside the build options; the build
+      // result (source counts, gc, etc.) is merged in on completion, so these
+      // keys survive to the final record. `triggeredBy` defaults to "manual"
+      // so a direct API create is attributed without the caller opting in.
+      const metadata: Record<string, unknown> = {
          forceRefresh: options.forceRefresh ?? false,
          autoLoadManifest: options.autoLoadManifest ?? false,
+         triggeredBy: options.triggeredBy ?? "manual",
       };
+      if (options.scheduleId !== undefined) {
+         metadata.scheduleId = options.scheduleId;
+      }
 
       try {
          return await this.repository.createMaterialization(

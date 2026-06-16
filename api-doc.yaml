@@ -2304,6 +2304,14 @@ paths:
             type: integer
             minimum: 0
           description: Number of materializations to skip
+        - name: scheduleId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Filter to materializations triggered by (or run for) the
+            given schedule id — includes both automatic ticker runs and manual
+            run-now runs of that schedule.
       responses:
         "200":
           description: List of materializations
@@ -3938,8 +3946,12 @@ components:
           description: Error message if the materialization failed
         metadata:
           type: [ "object", "null" ]
-          description: Materialization metadata including build options, source counts,
-            and durations
+          description: >-
+            Materialization metadata including build options (forceRefresh,
+            autoLoadManifest), source counts and durations, and trigger
+            attribution: `triggeredBy` ("schedule" for automatic ticker runs,
+            "manual" for direct API or run-now) and, for schedule-originated
+            runs, the originating `scheduleId`.
         createdAt:
           type: string
           format: date-time

@@ -519,12 +519,18 @@ describe("ScheduleService", () => {
          );
 
          expect(result.id).toBe("mat-9");
-         // action flags forwarded against the schedule's target package
+         // action flags forwarded against the schedule's target package, plus
+         // attribution: a manual run-now still carries the scheduleId.
          expect(
             ctx.materializationService.createMaterialization.calledWith(
                "my-environment",
                "pkg",
-               { forceRefresh: true, autoLoadManifest: undefined },
+               {
+                  forceRefresh: true,
+                  autoLoadManifest: undefined,
+                  triggeredBy: "manual",
+                  scheduleId: "sched-1",
+               },
             ),
          ).toBe(true);
          // recorded SUCCESS with the materialization id, untouched nextRunAt
@@ -634,12 +640,18 @@ describe("ScheduleService", () => {
 
          await ctx.service.fireDueSchedule(schedule, now);
 
-         // Dispatched against the resolved env name + target package.
+         // Dispatched against the resolved env name + target package, attributed
+         // to the schedule (automatic) with its id.
          expect(
             ctx.materializationService.createMaterialization.calledWith(
                "my-environment",
                "pkg",
-               { forceRefresh: true, autoLoadManifest: undefined },
+               {
+                  forceRefresh: true,
+                  autoLoadManifest: undefined,
+                  triggeredBy: "schedule",
+                  scheduleId: "sched-1",
+               },
             ),
          ).toBe(true);
          // SUCCESS recorded.

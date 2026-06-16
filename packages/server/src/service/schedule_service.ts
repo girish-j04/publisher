@@ -16,7 +16,10 @@ import {
 } from "../storage/DatabaseInterface";
 import { DuplicateScheduleNameError } from "../storage/duckdb/ScheduleRepository";
 import { EnvironmentStore } from "./environment_store";
-import { MaterializationService } from "./materialization_service";
+import {
+   MaterializationService,
+   MaterializationTrigger,
+} from "./materialization_service";
 import { resolveEnvironmentId } from "./resolve_environment";
 import { computeNextRun, isValidCron, isValidTimezone } from "./schedule_cron";
 
@@ -310,7 +313,9 @@ export class ScheduleService {
       scheduleId: string,
    ): Promise<Materialization> {
       const schedule = await this.getSchedule(environmentName, scheduleId);
-      return this.triggerMaterialization(environmentName, schedule);
+      // A manual run-now is attributed as "manual" but still carries the
+      // scheduleId, so it shows up in the schedule's run history.
+      return this.triggerMaterialization(environmentName, schedule, "manual");
    }
 
    /**
@@ -359,7 +364,11 @@ export class ScheduleService {
       }
 
       try {
-         await this.triggerMaterialization(environment.name, schedule);
+         await this.triggerMaterialization(
+            environment.name,
+            schedule,
+            "schedule",
+         );
       } catch {
          // Outcome already recorded on the schedule by triggerMaterialization;
          // the ticker treats SKIPPED/FAILED as normal and keeps going.
@@ -404,6 +413,7 @@ export class ScheduleService {
    private async triggerMaterialization(
       environmentName: string,
       schedule: Schedule,
+      triggeredBy: MaterializationTrigger,
    ): Promise<Materialization> {
       const ranAt = new Date();
       try {
@@ -414,6 +424,10 @@ export class ScheduleService {
                {
                   forceRefresh: schedule.action.forceRefresh,
                   autoLoadManifest: schedule.action.autoLoadManifest,
+                  // Attribution (F6): record who triggered the run and which
+                  // schedule it came from, for run-history filtering.
+                  triggeredBy,
+                  scheduleId: schedule.id,
                },
             );
          const started = await this.materializationService.startMaterialization(
