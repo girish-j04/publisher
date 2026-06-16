@@ -1,5 +1,6 @@
 import {
    BadRequestError,
+   FrozenConfigError,
    MaterializationConflictError,
    ScheduleConflictError,
    ScheduleNotFoundError,
@@ -25,6 +26,8 @@ import { computeNextRun, isValidCron, isValidTimezone } from "./schedule_cron";
  */
 export interface CreateScheduleParams {
    name: string;
+   /** The package this schedule materializes (the action target). */
+   packageName: string;
    cron: string;
    /** IANA zone the cron is interpreted in. Defaults to "UTC" when omitted. */
    timezone?: string;
@@ -42,6 +45,7 @@ export interface CreateScheduleParams {
  */
 export interface UpdateScheduleParams {
    name?: string;
+   packageName?: string;
    cron?: string;
    timezone?: string;
    enabled?: boolean;
@@ -80,18 +84,22 @@ function normalizeAction(action?: ScheduleAction): ScheduleAction {
 }
 
 /**
- * Business logic for package schedules: CRUD with validation, authoritative
+ * Business logic for schedules: CRUD with validation, authoritative
  * `nextRunAt` maintenance, and manual "run now" dispatch.
  *
- * A schedule is a recurring trigger scoped to one (environment, package) that
- * fires a {@link ScheduleAction} on a cron cadence. This service owns the
- * single source of truth for *when* a schedule next fires — `nextRunAt` is
- * always derived here from the cron + timezone via {@link computeNextRun}, so
- * the F5 ticker only ever has to read it, never recompute on the read path.
+ * A schedule is an **environment-scoped** recurring trigger (a sibling of
+ * connections and packages) that fires a {@link ScheduleAction} on a cron
+ * cadence; `packageName` is the materialize *target*, and schedules are unique
+ * by `(environment, name)`. This service owns the single source of truth for
+ * *when* a schedule next fires — `nextRunAt` is always derived here from the
+ * cron + timezone via {@link computeNextRun}, so the F5 ticker only ever has to
+ * read it, never recompute on the read path.
  *
  * All validation lives at this layer (not the controller) so every entry
  * point — REST today, the ticker's run dispatch, and any future declarative
- * config loader — goes through the same gates.
+ * config loader — goes through the same gates. Mutations are refused with a 403
+ * when `publisher.config.json` has `frozenConfig: true`; run-now (and the
+ * ticker) are operational triggers, not config edits, so they stay ungated.
  */
 export class ScheduleService {
    constructor(
@@ -103,37 +111,36 @@ export class ScheduleService {
       return this.environmentStore.storageManager.getRepository();
    }
 
+   /** Refuse config-editing operations when the publisher config is frozen. */
+   private assertNotFrozen(): void {
+      if (this.environmentStore.publisherConfigIsFrozen) {
+         throw new FrozenConfigError();
+      }
+   }
+
    // ==================== QUERIES ====================
 
    async listSchedules(
       environmentName: string,
-      packageName: string,
       options?: { limit?: number; offset?: number },
    ): Promise<Schedule[]> {
       const environmentId = await this.resolveEnvironmentId(environmentName);
-      return this.repository.listSchedules(environmentId, packageName, options);
+      return this.repository.listSchedules(environmentId, options);
    }
 
    /**
     * Fetch a single schedule, enforcing that it belongs to the requested
-    * (environment, package). A schedule under a different package reads as
-    * "not found" rather than leaking its existence.
+    * environment. A schedule in another environment reads as "not found"
+    * rather than leaking its existence.
     */
    async getSchedule(
       environmentName: string,
-      packageName: string,
       scheduleId: string,
    ): Promise<Schedule> {
       const environmentId = await this.resolveEnvironmentId(environmentName);
       const schedule = await this.repository.getScheduleById(scheduleId);
-      if (
-         !schedule ||
-         schedule.environmentId !== environmentId ||
-         schedule.packageName !== packageName
-      ) {
-         throw new ScheduleNotFoundError(
-            `Schedule ${scheduleId} not found for package ${packageName}`,
-         );
+      if (!schedule || schedule.environmentId !== environmentId) {
+         throw new ScheduleNotFoundError(`Schedule ${scheduleId} not found`);
       }
       return schedule;
    }
@@ -142,22 +149,22 @@ export class ScheduleService {
 
    async createSchedule(
       environmentName: string,
-      packageName: string,
       params: CreateScheduleParams,
    ): Promise<Schedule> {
+      this.assertNotFrozen();
       const environmentId = await this.resolveEnvironmentId(environmentName);
-
-      // Verify the package exists (throws PackageNotFoundError -> 404).
-      const environment = await this.environmentStore.getEnvironment(
-         environmentName,
-         false,
-      );
-      await environment.getPackage(packageName, false);
 
       const name = (params.name ?? "").trim();
       if (!name) {
          throw new BadRequestError("Schedule name is required");
       }
+      const packageName = (params.packageName ?? "").trim();
+      if (!packageName) {
+         throw new BadRequestError("Schedule packageName is required");
+      }
+      // Verify the target package exists (throws PackageNotFoundError -> 404).
+      await this.assertPackageExists(environmentName, packageName);
+
       if (!isValidCron(params.cron)) {
          throw new BadRequestError(
             `Invalid cron expression: ${String(params.cron)}`,
@@ -188,21 +195,17 @@ export class ScheduleService {
             nextRunAt,
          });
       } catch (err) {
-         throw this.translateDuplicate(err, name, packageName);
+         throw this.translateDuplicate(err, name, environmentName);
       }
    }
 
    async updateSchedule(
       environmentName: string,
-      packageName: string,
       scheduleId: string,
       params: UpdateScheduleParams,
    ): Promise<Schedule> {
-      const existing = await this.getSchedule(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+      this.assertNotFrozen();
+      const existing = await this.getSchedule(environmentName, scheduleId);
 
       const updates: UpdateScheduleInput = {};
 
@@ -212,6 +215,14 @@ export class ScheduleService {
             throw new BadRequestError("Schedule name cannot be empty");
          }
          updates.name = name;
+      }
+      if (params.packageName !== undefined) {
+         const packageName = params.packageName.trim();
+         if (!packageName) {
+            throw new BadRequestError("Schedule packageName cannot be empty");
+         }
+         await this.assertPackageExists(environmentName, packageName);
+         updates.packageName = packageName;
       }
       if (params.cron !== undefined) {
          if (!isValidCron(params.cron)) {
@@ -235,8 +246,8 @@ export class ScheduleService {
       }
 
       // Recompute the authoritative nextRunAt as a side effect of cadence or
-      // enablement edits. A plain rename/action edit leaves the existing
-      // schedule untouched so we don't shift the next firing.
+      // enablement edits. A plain rename/retarget/action edit leaves the
+      // existing schedule untouched so we don't shift the next firing.
       const effectiveEnabled = params.enabled ?? existing.enabled;
       const effectiveCron = updates.cron ?? existing.cron;
       const effectiveTimezone = updates.timezone ?? existing.timezone;
@@ -260,21 +271,17 @@ export class ScheduleService {
          throw this.translateDuplicate(
             err,
             updates.name ?? existing.name,
-            packageName,
+            environmentName,
          );
       }
    }
 
    async deleteSchedule(
       environmentName: string,
-      packageName: string,
       scheduleId: string,
    ): Promise<void> {
-      const schedule = await this.getSchedule(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+      this.assertNotFrozen();
+      const schedule = await this.getSchedule(environmentName, scheduleId);
       await this.repository.deleteSchedule(schedule.id);
    }
 
@@ -284,28 +291,24 @@ export class ScheduleService {
     * Manually fire a schedule's action immediately, regardless of its cron or
     * enabled state. Records the dispatch outcome on the schedule but leaves
     * `nextRunAt` alone — a manual run is out-of-band and must not shift the
-    * recurring cadence. Surfaces a 409 if the package already has an active
-    * materialization.
+    * recurring cadence. Surfaces a 409 if the target package already has an
+    * active materialization. Not gated by frozenConfig: running is an
+    * operation, not a config edit.
     */
    async runScheduleNow(
       environmentName: string,
-      packageName: string,
       scheduleId: string,
    ): Promise<Materialization> {
-      const schedule = await this.getSchedule(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+      const schedule = await this.getSchedule(environmentName, scheduleId);
       return this.triggerMaterialization(environmentName, schedule);
    }
 
    /**
-    * Create + start a materialization for the schedule's action and record the
-    * dispatch outcome (SUCCESS / SKIPPED / FAILED) on the schedule. The status
-    * reflects the *dispatch*, not the eventual build result — materializations
-    * run in the background, so we can only know whether the run was kicked off,
-    * skipped due to an active build, or failed to start.
+    * Create + start a materialization for the schedule's target package and
+    * record the dispatch outcome (SUCCESS / SKIPPED / FAILED) on the schedule.
+    * The status reflects the *dispatch*, not the eventual build result —
+    * materializations run in the background, so we can only know whether the
+    * run was kicked off, skipped due to an active build, or failed to start.
     *
     * Rethrows so callers can react: the REST run-now path maps the error to an
     * HTTP status; the F5 ticker will wrap this in a non-throwing catch.
@@ -365,14 +368,26 @@ export class ScheduleService {
 
    // ==================== HELPERS ====================
 
+   /** Throw PackageNotFoundError if `packageName` isn't installed in the env. */
+   private async assertPackageExists(
+      environmentName: string,
+      packageName: string,
+   ): Promise<void> {
+      const environment = await this.environmentStore.getEnvironment(
+         environmentName,
+         false,
+      );
+      await environment.getPackage(packageName, false);
+   }
+
    private translateDuplicate(
       err: unknown,
       name: string,
-      packageName: string,
+      environmentName: string,
    ): unknown {
       if (err instanceof DuplicateScheduleNameError) {
          return new ScheduleConflictError(
-            `A schedule named '${name}' already exists for package '${packageName}'`,
+            `A schedule named '${name}' already exists in environment '${environmentName}'`,
          );
       }
       return err;

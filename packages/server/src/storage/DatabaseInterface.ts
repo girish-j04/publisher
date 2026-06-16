@@ -83,13 +83,11 @@ export interface ResourceRepository {
    // Schedules
    listSchedules(
       environmentId: string,
-      packageName: string,
       options?: { limit?: number; offset?: number },
    ): Promise<Schedule[]>;
    getScheduleById(id: string): Promise<Schedule | null>;
    getScheduleByName(
       environmentId: string,
-      packageName: string,
       name: string,
    ): Promise<Schedule | null>;
    /**
@@ -178,10 +176,13 @@ export interface ScheduleAction {
 export type ScheduleRunStatus = "SUCCESS" | "FAILED" | "SKIPPED";
 
 /**
- * A recurring trigger that fires a {@link ScheduleAction} on a cron cadence,
- * scoped to a single (environment, package). `nextRunAt` is the authoritative,
- * DB-stored time the scheduler ticker compares against; the `lastRun*` fields
- * record the outcome of the most recent firing for run history.
+ * A recurring trigger that fires a {@link ScheduleAction} on a cron cadence.
+ * The resource is **environment-scoped** (a sibling of connections and
+ * packages); `packageName` is the materialize *target*, not part of the
+ * resource identity — schedules are unique by `(environmentId, name)`.
+ * `nextRunAt` is the authoritative, DB-stored time the scheduler ticker
+ * compares against; the `lastRun*` fields record the outcome of the most
+ * recent firing for run history.
  */
 export interface Schedule {
    id: string;
@@ -213,6 +214,7 @@ export interface CreateScheduleInput {
 
 export interface UpdateScheduleInput {
    name?: string;
+   packageName?: string;
    cron?: string;
    timezone?: string;
    enabled?: boolean;

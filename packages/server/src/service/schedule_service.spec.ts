@@ -3,6 +3,7 @@ import * as sinon from "sinon";
 import {
    BadRequestError,
    EnvironmentNotFoundError,
+   FrozenConfigError,
    MaterializationConflictError,
    ScheduleConflictError,
    ScheduleNotFoundError,
@@ -105,8 +106,9 @@ function createMocks() {
    const getPackage = sandbox.stub().resolves({});
    const environmentStore = {
       storageManager,
+      publisherConfigIsFrozen: false,
       getEnvironment: sandbox.stub().resolves({ getPackage }),
-   } as unknown as EnvironmentStore;
+   } as unknown as EnvironmentStore & { publisherConfigIsFrozen: boolean };
 
    const materializationService = {
       createMaterialization: sandbox.stub(),
@@ -157,7 +159,7 @@ describe("ScheduleService", () => {
    it("throws EnvironmentNotFoundError when the environment is unknown", async () => {
       ctx.repository.getEnvironmentByName.resolves(null);
 
-      await expect(ctx.service.listSchedules("unknown", "pkg")).rejects.toThrow(
+      await expect(ctx.service.listSchedules("unknown")).rejects.toThrow(
          EnvironmentNotFoundError,
       );
    });
@@ -165,35 +167,28 @@ describe("ScheduleService", () => {
    // ==================== QUERIES ====================
 
    describe("listSchedules", () => {
-      it("lists schedules for the resolved environment + package", async () => {
+      it("lists schedules for the resolved environment", async () => {
          const schedules = [makeSchedule(), makeSchedule({ id: "sched-2" })];
          ctx.repository.listSchedules.resolves(schedules);
 
-         const result = await ctx.service.listSchedules(
-            "my-environment",
-            "pkg",
-            {
-               limit: 10,
-            },
-         );
+         const result = await ctx.service.listSchedules("my-environment", {
+            limit: 10,
+         });
 
          expect(result).toEqual(schedules);
          expect(
-            ctx.repository.listSchedules.calledWith("proj-1", "pkg", {
-               limit: 10,
-            }),
+            ctx.repository.listSchedules.calledWith("proj-1", { limit: 10 }),
          ).toBe(true);
       });
    });
 
    describe("getSchedule", () => {
-      it("returns a schedule scoped to the package", async () => {
+      it("returns a schedule scoped to the environment", async () => {
          const schedule = makeSchedule();
          ctx.repository.getScheduleById.resolves(schedule);
 
          const result = await ctx.service.getSchedule(
             "my-environment",
-            "pkg",
             "sched-1",
          );
          expect(result).toEqual(schedule);
@@ -203,17 +198,7 @@ describe("ScheduleService", () => {
          ctx.repository.getScheduleById.resolves(null);
 
          await expect(
-            ctx.service.getSchedule("my-environment", "pkg", "missing"),
-         ).rejects.toThrow(ScheduleNotFoundError);
-      });
-
-      it("throws ScheduleNotFoundError for a different package", async () => {
-         ctx.repository.getScheduleById.resolves(
-            makeSchedule({ packageName: "other-pkg" }),
-         );
-
-         await expect(
-            ctx.service.getSchedule("my-environment", "pkg", "sched-1"),
+            ctx.service.getSchedule("my-environment", "missing"),
          ).rejects.toThrow(ScheduleNotFoundError);
       });
 
@@ -223,7 +208,7 @@ describe("ScheduleService", () => {
          );
 
          await expect(
-            ctx.service.getSchedule("my-environment", "pkg", "sched-1"),
+            ctx.service.getSchedule("my-environment", "sched-1"),
          ).rejects.toThrow(ScheduleNotFoundError);
       });
    });
@@ -232,11 +217,11 @@ describe("ScheduleService", () => {
 
    describe("createSchedule", () => {
       it("computes nextRunAt for an enabled schedule and defaults action/timezone", async () => {
-         const result = await ctx.service.createSchedule(
-            "my-environment",
-            "pkg",
-            { name: "nightly", cron: "0 0 * * *" },
-         );
+         const result = await ctx.service.createSchedule("my-environment", {
+            name: "nightly",
+            packageName: "pkg",
+            cron: "0 0 * * *",
+         });
 
          const input = ctx.repository.createSchedule.firstCall.args[0];
          expect(input.environmentId).toBe("proj-1");
@@ -246,13 +231,14 @@ describe("ScheduleService", () => {
          expect(input.action).toEqual({ type: "materialize" });
          expect(input.nextRunAt).toBeInstanceOf(Date);
          expect(result.id).toBe("sched-new");
-         // package existence was verified
+         // target package existence was verified
          expect(ctx.getPackage.calledWith("pkg", false)).toBe(true);
       });
 
       it("creates a disabled schedule with a null nextRunAt", async () => {
-         await ctx.service.createSchedule("my-environment", "pkg", {
+         await ctx.service.createSchedule("my-environment", {
             name: "paused",
+            packageName: "pkg",
             cron: "0 0 * * *",
             enabled: false,
          });
@@ -263,8 +249,9 @@ describe("ScheduleService", () => {
       });
 
       it("passes action flags through", async () => {
-         await ctx.service.createSchedule("my-environment", "pkg", {
+         await ctx.service.createSchedule("my-environment", {
             name: "refresh",
+            packageName: "pkg",
             cron: "0 0 * * *",
             action: { type: "materialize", forceRefresh: true },
          });
@@ -278,8 +265,19 @@ describe("ScheduleService", () => {
 
       it("rejects an empty name", async () => {
          await expect(
-            ctx.service.createSchedule("my-environment", "pkg", {
+            ctx.service.createSchedule("my-environment", {
                name: "   ",
+               packageName: "pkg",
+               cron: "0 0 * * *",
+            }),
+         ).rejects.toThrow(BadRequestError);
+      });
+
+      it("rejects a missing packageName", async () => {
+         await expect(
+            ctx.service.createSchedule("my-environment", {
+               name: "no-target",
+               packageName: "  ",
                cron: "0 0 * * *",
             }),
          ).rejects.toThrow(BadRequestError);
@@ -287,8 +285,9 @@ describe("ScheduleService", () => {
 
       it("rejects an invalid cron", async () => {
          await expect(
-            ctx.service.createSchedule("my-environment", "pkg", {
+            ctx.service.createSchedule("my-environment", {
                name: "bad",
+               packageName: "pkg",
                cron: "99 99 * * *",
             }),
          ).rejects.toThrow(BadRequestError);
@@ -296,8 +295,9 @@ describe("ScheduleService", () => {
 
       it("rejects an invalid timezone", async () => {
          await expect(
-            ctx.service.createSchedule("my-environment", "pkg", {
+            ctx.service.createSchedule("my-environment", {
                name: "bad",
+               packageName: "pkg",
                cron: "0 0 * * *",
                timezone: "Not/AZone",
             }),
@@ -306,8 +306,9 @@ describe("ScheduleService", () => {
 
       it("rejects an unsupported action type", async () => {
          await expect(
-            ctx.service.createSchedule("my-environment", "pkg", {
+            ctx.service.createSchedule("my-environment", {
                name: "bad",
+               packageName: "pkg",
                cron: "0 0 * * *",
                action: { type: "report" } as never,
             }),
@@ -316,15 +317,29 @@ describe("ScheduleService", () => {
 
       it("translates a duplicate-name collision into ScheduleConflictError", async () => {
          ctx.repository.createSchedule.rejects(
-            new DuplicateScheduleNameError("proj-1", "pkg", "nightly"),
+            new DuplicateScheduleNameError("proj-1", "nightly"),
          );
 
          await expect(
-            ctx.service.createSchedule("my-environment", "pkg", {
+            ctx.service.createSchedule("my-environment", {
                name: "nightly",
+               packageName: "pkg",
                cron: "0 0 * * *",
             }),
          ).rejects.toThrow(ScheduleConflictError);
+      });
+
+      it("refuses to create when the config is frozen", async () => {
+         ctx.environmentStore.publisherConfigIsFrozen = true;
+
+         await expect(
+            ctx.service.createSchedule("my-environment", {
+               name: "nightly",
+               packageName: "pkg",
+               cron: "0 0 * * *",
+            }),
+         ).rejects.toThrow(FrozenConfigError);
+         expect(ctx.repository.createSchedule.called).toBe(false);
       });
    });
 
@@ -336,7 +351,7 @@ describe("ScheduleService", () => {
       });
 
       it("recomputes nextRunAt when the cron changes", async () => {
-         await ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
             cron: "*/15 * * * *",
          });
 
@@ -346,7 +361,7 @@ describe("ScheduleService", () => {
       });
 
       it("recomputes nextRunAt when the timezone changes", async () => {
-         await ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
             timezone: "UTC",
          });
 
@@ -355,7 +370,7 @@ describe("ScheduleService", () => {
       });
 
       it("nulls nextRunAt when the schedule is disabled", async () => {
-         await ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
             enabled: false,
          });
 
@@ -369,7 +384,7 @@ describe("ScheduleService", () => {
             makeSchedule({ enabled: false, nextRunAt: null }),
          );
 
-         await ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
             enabled: true,
          });
 
@@ -378,8 +393,20 @@ describe("ScheduleService", () => {
          expect(updates.nextRunAt).toBeInstanceOf(Date);
       });
 
+      it("retargets to a different package after verifying it exists", async () => {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
+            packageName: "other-pkg",
+         });
+
+         const [, updates] = ctx.repository.updateSchedule.firstCall.args;
+         expect(updates.packageName).toBe("other-pkg");
+         expect(ctx.getPackage.calledWith("other-pkg", false)).toBe(true);
+         // retarget alone doesn't shift the next firing
+         expect("nextRunAt" in updates).toBe(false);
+      });
+
       it("leaves nextRunAt untouched for a name-only edit", async () => {
-         await ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+         await ctx.service.updateSchedule("my-environment", "sched-1", {
             name: "renamed",
          });
 
@@ -390,7 +417,7 @@ describe("ScheduleService", () => {
 
       it("rejects an empty name", async () => {
          await expect(
-            ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+            ctx.service.updateSchedule("my-environment", "sched-1", {
                name: "  ",
             }),
          ).rejects.toThrow(BadRequestError);
@@ -398,7 +425,7 @@ describe("ScheduleService", () => {
 
       it("rejects an invalid cron", async () => {
          await expect(
-            ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+            ctx.service.updateSchedule("my-environment", "sched-1", {
                cron: "not a cron",
             }),
          ).rejects.toThrow(BadRequestError);
@@ -408,7 +435,7 @@ describe("ScheduleService", () => {
          ctx.repository.getScheduleById.resolves(null);
 
          await expect(
-            ctx.service.updateSchedule("my-environment", "pkg", "missing", {
+            ctx.service.updateSchedule("my-environment", "missing", {
                name: "x",
             }),
          ).rejects.toThrow(ScheduleNotFoundError);
@@ -416,14 +443,25 @@ describe("ScheduleService", () => {
 
       it("translates a duplicate-name collision into ScheduleConflictError", async () => {
          ctx.repository.updateSchedule.rejects(
-            new DuplicateScheduleNameError("proj-1", "pkg", "taken"),
+            new DuplicateScheduleNameError("proj-1", "taken"),
          );
 
          await expect(
-            ctx.service.updateSchedule("my-environment", "pkg", "sched-1", {
+            ctx.service.updateSchedule("my-environment", "sched-1", {
                name: "taken",
             }),
          ).rejects.toThrow(ScheduleConflictError);
+      });
+
+      it("refuses to update when the config is frozen", async () => {
+         ctx.environmentStore.publisherConfigIsFrozen = true;
+
+         await expect(
+            ctx.service.updateSchedule("my-environment", "sched-1", {
+               name: "x",
+            }),
+         ).rejects.toThrow(FrozenConfigError);
+         expect(ctx.repository.updateSchedule.called).toBe(false);
       });
    });
 
@@ -434,7 +472,7 @@ describe("ScheduleService", () => {
          ctx.repository.getScheduleById.resolves(makeSchedule());
          ctx.repository.deleteSchedule.resolves();
 
-         await ctx.service.deleteSchedule("my-environment", "pkg", "sched-1");
+         await ctx.service.deleteSchedule("my-environment", "sched-1");
 
          expect(ctx.repository.deleteSchedule.calledWith("sched-1")).toBe(true);
       });
@@ -443,8 +481,17 @@ describe("ScheduleService", () => {
          ctx.repository.getScheduleById.resolves(null);
 
          await expect(
-            ctx.service.deleteSchedule("my-environment", "pkg", "missing"),
+            ctx.service.deleteSchedule("my-environment", "missing"),
          ).rejects.toThrow(ScheduleNotFoundError);
+      });
+
+      it("refuses to delete when the config is frozen", async () => {
+         ctx.environmentStore.publisherConfigIsFrozen = true;
+
+         await expect(
+            ctx.service.deleteSchedule("my-environment", "sched-1"),
+         ).rejects.toThrow(FrozenConfigError);
+         expect(ctx.repository.deleteSchedule.called).toBe(false);
       });
    });
 
@@ -468,12 +515,11 @@ describe("ScheduleService", () => {
 
          const result = await ctx.service.runScheduleNow(
             "my-environment",
-            "pkg",
             "sched-1",
          );
 
          expect(result.id).toBe("mat-9");
-         // action flags forwarded
+         // action flags forwarded against the schedule's target package
          expect(
             ctx.materializationService.createMaterialization.calledWith(
                "my-environment",
@@ -496,7 +542,7 @@ describe("ScheduleService", () => {
          );
 
          await expect(
-            ctx.service.runScheduleNow("my-environment", "pkg", "sched-1"),
+            ctx.service.runScheduleNow("my-environment", "sched-1"),
          ).rejects.toThrow(MaterializationConflictError);
 
          const [, updates] = ctx.repository.updateSchedule.firstCall.args;
@@ -511,11 +557,28 @@ describe("ScheduleService", () => {
          );
 
          await expect(
-            ctx.service.runScheduleNow("my-environment", "pkg", "sched-1"),
+            ctx.service.runScheduleNow("my-environment", "sched-1"),
          ).rejects.toThrow("boom");
 
          const [, updates] = ctx.repository.updateSchedule.firstCall.args;
          expect(updates.lastRunStatus).toBe("FAILED");
+      });
+
+      it("runs even when the config is frozen (operation, not edit)", async () => {
+         ctx.environmentStore.publisherConfigIsFrozen = true;
+         ctx.repository.getScheduleById.resolves(makeSchedule());
+         ctx.materializationService.createMaterialization.resolves(
+            makeMaterialization({ id: "mat-9", status: "PENDING" }),
+         );
+         ctx.materializationService.startMaterialization.resolves(
+            makeMaterialization({ id: "mat-9", status: "RUNNING" }),
+         );
+
+         const result = await ctx.service.runScheduleNow(
+            "my-environment",
+            "sched-1",
+         );
+         expect(result.id).toBe("mat-9");
       });
    });
 });

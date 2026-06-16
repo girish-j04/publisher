@@ -9,25 +9,26 @@ import { DuckDBConnection } from "./DuckDBConnection";
 
 /**
  * Thrown when creating a schedule whose `name` collides with an existing
- * schedule in the same (environment, package). Surfaced separately from a
- * generic DB error so the service layer can translate it to a 409.
+ * schedule in the same environment. Surfaced separately from a generic DB
+ * error so the service layer can translate it to a 409.
  */
 export class DuplicateScheduleNameError extends Error {
-   constructor(environmentId: string, packageName: string, name: string) {
+   constructor(environmentId: string, name: string) {
       super(
-         `Schedule '${name}' already exists for (${environmentId}, ${packageName})`,
+         `Schedule '${name}' already exists in environment ${environmentId}`,
       );
       this.name = "DuplicateScheduleNameError";
    }
 }
 
 /**
- * DuckDB-backed repository for package schedules.
+ * DuckDB-backed repository for schedules.
  *
- * A Schedule is a recurring trigger for an (environment, package) pair. The
- * scheduler ticker reads due rows via {@link listDue}; CRUD mirrors the other
- * repositories (parameterized writes, JSON round-trip for `action`, TIMESTAMP
- * -> Date mapping).
+ * A Schedule is an **environment-scoped** recurring trigger (unique by
+ * `(environment_id, name)`); `package_name` is the materialize target, not part
+ * of the identity. The scheduler ticker reads due rows via {@link listDue};
+ * CRUD mirrors the other repositories (parameterized writes, JSON round-trip
+ * for `action`, TIMESTAMP -> Date mapping).
  */
 export class ScheduleRepository {
    constructor(private db: DuckDBConnection) {}
@@ -46,12 +47,11 @@ export class ScheduleRepository {
 
    async list(
       environmentId: string,
-      packageName: string,
       options?: { limit?: number; offset?: number },
    ): Promise<Schedule[]> {
       let sql =
-         "SELECT * FROM schedules WHERE environment_id = ? AND package_name = ? ORDER BY created_at DESC";
-      const params: unknown[] = [environmentId, packageName];
+         "SELECT * FROM schedules WHERE environment_id = ? ORDER BY created_at DESC";
+      const params: unknown[] = [environmentId];
       if (options?.limit !== undefined) {
          sql += " LIMIT ?";
          params.push(options.limit);
@@ -74,12 +74,11 @@ export class ScheduleRepository {
 
    async getByName(
       environmentId: string,
-      packageName: string,
       name: string,
    ): Promise<Schedule | null> {
       const row = await this.db.get<Record<string, unknown>>(
-         "SELECT * FROM schedules WHERE environment_id = ? AND package_name = ? AND name = ?",
-         [environmentId, packageName, name],
+         "SELECT * FROM schedules WHERE environment_id = ? AND name = ?",
+         [environmentId, name],
       );
       return row ? this.mapRow(row) : null;
    }
@@ -134,7 +133,6 @@ export class ScheduleRepository {
          if (isUniqueViolation(err)) {
             throw new DuplicateScheduleNameError(
                input.environmentId,
-               input.packageName,
                input.name,
             );
          }
@@ -149,6 +147,10 @@ export class ScheduleRepository {
       if (updates.name !== undefined) {
          setClauses.push("name = ?");
          params.push(updates.name);
+      }
+      if (updates.packageName !== undefined) {
+         setClauses.push("package_name = ?");
+         params.push(updates.packageName);
       }
       if (updates.cron !== undefined) {
          setClauses.push("cron = ?");
@@ -198,7 +200,6 @@ export class ScheduleRepository {
             const existing = await this.getById(id);
             throw new DuplicateScheduleNameError(
                existing?.environmentId ?? "?",
-               existing?.packageName ?? "?",
                updates.name ?? existing?.name ?? "?",
             );
          }
@@ -216,6 +217,11 @@ export class ScheduleRepository {
       await this.db.run("DELETE FROM schedules WHERE id = ?", [id]);
    }
 
+   /**
+    * Delete every schedule whose materialize *target* is `packageName`. Called
+    * from the package-delete cascade so schedules pointing at a removed package
+    * don't linger and fail at fire time.
+    */
    async deleteByPackage(
       environmentId: string,
       packageName: string,
@@ -273,8 +279,8 @@ export class ScheduleRepository {
 
 /**
  * DuckDB surfaces unique-constraint violations as plain Errors. The schedules
- * table has a single unique constraint (environment_id, package_name, name),
- * so any unique violation here is a duplicate schedule name.
+ * table has a single unique constraint (environment_id, name), so any unique
+ * violation here is a duplicate schedule name.
  */
 function isUniqueViolation(err: unknown): boolean {
    if (!(err instanceof Error)) return false;

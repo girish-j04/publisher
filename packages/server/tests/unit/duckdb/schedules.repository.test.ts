@@ -99,22 +99,25 @@ describe("ScheduleRepository (real connection)", () => {
 
    it("looks up by name and returns null for a miss", async () => {
       await schedules.create(baseInput());
-      const hit = await schedules.getByName(env.id, "pkg-a", "nightly");
+      const hit = await schedules.getByName(env.id, "nightly");
       expect(hit?.name).toBe("nightly");
-      expect(await schedules.getByName(env.id, "pkg-a", "nope")).toBeNull();
+      expect(await schedules.getByName(env.id, "nope")).toBeNull();
    });
 
-   it("enforces unique (env, package, name) but allows reuse across packages", async () => {
+   it("enforces unique (env, name) across the whole environment", async () => {
       await schedules.create(baseInput());
 
       await expect(schedules.create(baseInput())).rejects.toBeInstanceOf(
          DuplicateScheduleNameError,
       );
 
-      // Same name under a different package is allowed.
-      const other = await schedules.create(
-         baseInput({ packageName: "pkg-b" }),
-      );
+      // Env-scoped: the same name targeting a different package also collides.
+      await expect(
+         schedules.create(baseInput({ packageName: "pkg-b" })),
+      ).rejects.toBeInstanceOf(DuplicateScheduleNameError);
+
+      // A different name is fine, even targeting the same package.
+      const other = await schedules.create(baseInput({ name: "weekly" }));
       expect(other.id).toBeTruthy();
    });
 
@@ -139,6 +142,14 @@ describe("ScheduleRepository (real connection)", () => {
       expect(updated.updatedAt.getTime()).toBeGreaterThanOrEqual(
          created.updatedAt.getTime(),
       );
+   });
+
+   it("retargets the schedule to a different package", async () => {
+      const created = await schedules.create(baseInput());
+      const updated = await schedules.update(created.id, {
+         packageName: "pkg-b",
+      });
+      expect(updated.packageName).toBe("pkg-b");
    });
 
    it("records a run outcome and advances nextRunAt", async () => {
@@ -202,34 +213,32 @@ describe("ScheduleRepository (real connection)", () => {
       expect(limited.map((s) => s.name)).toEqual(["due-early"]);
    });
 
-   it("lists by package with isolation and pagination", async () => {
+   it("lists all schedules in the environment with pagination", async () => {
       await schedules.create(baseInput({ name: "s1" }));
       await schedules.create(baseInput({ name: "s2" }));
       await schedules.create(baseInput({ packageName: "pkg-b", name: "s3" }));
 
-      const pkgA = await schedules.list(env.id, "pkg-a");
-      expect(pkgA.map((s) => s.name).sort()).toEqual(["s1", "s2"]);
+      const all = await schedules.list(env.id);
+      expect(all.map((s) => s.name).sort()).toEqual(["s1", "s2", "s3"]);
 
-      const pkgB = await schedules.list(env.id, "pkg-b");
-      expect(pkgB.map((s) => s.name)).toEqual(["s3"]);
-
-      const firstPage = await schedules.list(env.id, "pkg-a", { limit: 1 });
+      const firstPage = await schedules.list(env.id, { limit: 1 });
       expect(firstPage).toHaveLength(1);
    });
 
-   it("deletes by id, by package, and by environment", async () => {
+   it("deletes by id, by package target, and by environment", async () => {
       const a = await schedules.create(baseInput({ name: "a" }));
-      await schedules.create(baseInput({ name: "b" }));
+      await schedules.create(baseInput({ name: "b" })); // targets pkg-a
       await schedules.create(baseInput({ packageName: "pkg-b", name: "c" }));
 
       await schedules.deleteById(a.id);
       expect(await schedules.getById(a.id)).toBeNull();
 
+      // deleteByPackage removes schedules whose TARGET is pkg-a, leaving pkg-b.
       await schedules.deleteByPackage(env.id, "pkg-a");
-      expect(await schedules.list(env.id, "pkg-a")).toEqual([]);
-      expect(await schedules.list(env.id, "pkg-b")).toHaveLength(1);
+      const remaining = await schedules.list(env.id);
+      expect(remaining.map((s) => s.name)).toEqual(["c"]);
 
       await schedules.deleteByEnvironmentId(env.id);
-      expect(await schedules.list(env.id, "pkg-b")).toEqual([]);
+      expect(await schedules.list(env.id)).toEqual([]);
    });
 });

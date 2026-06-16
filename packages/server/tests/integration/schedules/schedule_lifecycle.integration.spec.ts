@@ -10,7 +10,8 @@ const __dirname = path.dirname(__filename);
 
 const PROJECT_NAME = "schedule-test-project";
 const PACKAGE_NAME = "persist-test";
-const API = `/api/v0/environments/${PROJECT_NAME}/packages/${PACKAGE_NAME}`;
+const ENV_API = `/api/v0/environments/${PROJECT_NAME}`;
+const PKG_API = `${ENV_API}/packages/${PACKAGE_NAME}`;
 
 describe("Schedule REST API (E2E)", () => {
    let env: (RestE2EEnv & { stop(): Promise<void> }) | null = null;
@@ -23,9 +24,7 @@ describe("Schedule REST API (E2E)", () => {
       // Best-effort: remove any leftover from a previous interrupted run so
       // the create below starts from a clean slate.
       try {
-         await fetch(`${baseUrl}/api/v0/environments/${PROJECT_NAME}`, {
-            method: "DELETE",
-         });
+         await fetch(`${baseUrl}${ENV_API}`, { method: "DELETE" });
       } catch {
          // nothing to clean up
       }
@@ -52,7 +51,7 @@ describe("Schedule REST API (E2E)", () => {
       let pkgReady = false;
       while (!pkgReady && Date.now() < deadline) {
          try {
-            const res = await fetch(`${baseUrl}${API}`);
+            const res = await fetch(`${baseUrl}${PKG_API}`);
             if (res.ok) {
                pkgReady = true;
                break;
@@ -70,9 +69,7 @@ describe("Schedule REST API (E2E)", () => {
    afterAll(async () => {
       if (baseUrl) {
          try {
-            await fetch(`${baseUrl}/api/v0/environments/${PROJECT_NAME}`, {
-               method: "DELETE",
-            });
+            await fetch(`${baseUrl}${ENV_API}`, { method: "DELETE" });
          } catch {
             // best-effort cleanup
          }
@@ -83,17 +80,24 @@ describe("Schedule REST API (E2E)", () => {
 
    // ── helpers ──────────────────────────────────────────────────────
 
-   function url(p: string): string {
-      return `${baseUrl}${API}${p}`;
+   /** Environment-scoped schedule endpoint. */
+   function schedulesUrl(p = ""): string {
+      return `${baseUrl}${ENV_API}/schedules${p}`;
    }
 
+   /** Package-scoped endpoint (materializations live under the package). */
+   function pkgUrl(p: string): string {
+      return `${baseUrl}${PKG_API}${p}`;
+   }
+
+   /** Create a schedule; injects the target packageName unless overridden. */
    async function createSchedule(
       body: Record<string, unknown>,
    ): Promise<Response> {
-      return fetch(url("/schedules"), {
+      return fetch(schedulesUrl(), {
          method: "POST",
          headers: { "Content-Type": "application/json" },
-         body: JSON.stringify(body),
+         body: JSON.stringify({ packageName: PACKAGE_NAME, ...body }),
       });
    }
 
@@ -103,7 +107,7 @@ describe("Schedule REST API (E2E)", () => {
    ): Promise<Record<string, unknown>> {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-         const res = await fetch(url(`/materializations/${id}`));
+         const res = await fetch(pkgUrl(`/materializations/${id}`));
          expect(res.status).toBe(200);
          const data = (await res.json()) as Record<string, unknown>;
          if (
@@ -131,21 +135,22 @@ describe("Schedule REST API (E2E)", () => {
          const created = (await res.json()) as Record<string, unknown>;
          expect(created.id).toBeDefined();
          expect(created.name).toBe("nightly");
+         expect(created.packageName).toBe(PACKAGE_NAME);
          expect(created.enabled).toBe(true);
          expect(created.nextRunAt).not.toBeNull();
          expect(created.action).toEqual({ type: "materialize" });
          scheduleId = created.id as string;
       });
 
-      it("lists the schedule", async () => {
-         const res = await fetch(url("/schedules"));
+      it("lists the schedule at the environment level", async () => {
+         const res = await fetch(schedulesUrl());
          expect(res.status).toBe(200);
          const list = (await res.json()) as Record<string, unknown>[];
          expect(list.some((s) => s.id === scheduleId)).toBe(true);
       });
 
       it("gets the schedule by id", async () => {
-         const res = await fetch(url(`/schedules/${scheduleId}`));
+         const res = await fetch(schedulesUrl(`/${scheduleId}`));
          expect(res.status).toBe(200);
          const got = (await res.json()) as Record<string, unknown>;
          expect(got.name).toBe("nightly");
@@ -153,10 +158,10 @@ describe("Schedule REST API (E2E)", () => {
 
       it("recomputes nextRunAt when the cron changes", async () => {
          const before = (await (
-            await fetch(url(`/schedules/${scheduleId}`))
+            await fetch(schedulesUrl(`/${scheduleId}`))
          ).json()) as Record<string, unknown>;
 
-         const res = await fetch(url(`/schedules/${scheduleId}`), {
+         const res = await fetch(schedulesUrl(`/${scheduleId}`), {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ cron: "*/5 * * * *" }),
@@ -168,7 +173,7 @@ describe("Schedule REST API (E2E)", () => {
       });
 
       it("nulls nextRunAt when disabled", async () => {
-         const res = await fetch(url(`/schedules/${scheduleId}`), {
+         const res = await fetch(schedulesUrl(`/${scheduleId}`), {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: false }),
@@ -180,12 +185,12 @@ describe("Schedule REST API (E2E)", () => {
       });
 
       it("deletes the schedule", async () => {
-         const res = await fetch(url(`/schedules/${scheduleId}`), {
+         const res = await fetch(schedulesUrl(`/${scheduleId}`), {
             method: "DELETE",
          });
          expect(res.status).toBe(204);
 
-         const getRes = await fetch(url(`/schedules/${scheduleId}`));
+         const getRes = await fetch(schedulesUrl(`/${scheduleId}`));
          expect(getRes.status).toBe(404);
       });
    });
@@ -215,6 +220,25 @@ describe("Schedule REST API (E2E)", () => {
          expect(res.status).toBe(400);
       });
 
+      it("rejects a missing packageName with 400", async () => {
+         // Bypass the helper so packageName is genuinely absent.
+         const res = await fetch(schedulesUrl(), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: "no-target", cron: "0 0 * * *" }),
+         });
+         expect(res.status).toBe(400);
+      });
+
+      it("rejects a non-existent target package with 404", async () => {
+         const res = await createSchedule({
+            name: "ghost-target",
+            packageName: "does-not-exist",
+            cron: "0 0 * * *",
+         });
+         expect(res.status).toBe(404);
+      });
+
       it("rejects a duplicate name with 409", async () => {
          const first = await createSchedule({
             name: "dup",
@@ -230,11 +254,11 @@ describe("Schedule REST API (E2E)", () => {
          });
          expect(second.status).toBe(409);
 
-         await fetch(url(`/schedules/${firstId}`), { method: "DELETE" });
+         await fetch(schedulesUrl(`/${firstId}`), { method: "DELETE" });
       });
 
       it("returns 404 for a non-existent schedule", async () => {
-         const res = await fetch(url("/schedules/non-existent-id-12345"));
+         const res = await fetch(schedulesUrl("/non-existent-id-12345"));
          expect(res.status).toBe(404);
       });
 
@@ -246,12 +270,12 @@ describe("Schedule REST API (E2E)", () => {
          const id = ((await create.json()) as Record<string, unknown>)
             .id as string;
 
-         const res = await fetch(url(`/schedules/${id}?action=bogus`), {
+         const res = await fetch(schedulesUrl(`/${id}?action=bogus`), {
             method: "POST",
          });
          expect(res.status).toBe(400);
 
-         await fetch(url(`/schedules/${id}`), { method: "DELETE" });
+         await fetch(schedulesUrl(`/${id}`), { method: "DELETE" });
       });
    });
 
@@ -273,10 +297,8 @@ describe("Schedule REST API (E2E)", () => {
 
             // Trigger a run; returns the started materialization (202).
             const runRes = await fetch(
-               url(`/schedules/${scheduleId}?action=run`),
-               {
-                  method: "POST",
-               },
+               schedulesUrl(`/${scheduleId}?action=run`),
+               { method: "POST" },
             );
             expect(runRes.status).toBe(202);
             const materialization = (await runRes.json()) as Record<
@@ -294,17 +316,17 @@ describe("Schedule REST API (E2E)", () => {
 
             // The schedule records the dispatch outcome.
             const after = (await (
-               await fetch(url(`/schedules/${scheduleId}`))
+               await fetch(schedulesUrl(`/${scheduleId}`))
             ).json()) as Record<string, unknown>;
             expect(after.lastRunStatus).toBe("SUCCESS");
             expect(after.lastMaterializationId).toBe(materialization.id);
             expect(after.lastRunAt).not.toBeNull();
 
             // Clean up the materialization + schedule.
-            await fetch(url(`/materializations/${materialization.id}`), {
+            await fetch(pkgUrl(`/materializations/${materialization.id}`), {
                method: "DELETE",
             });
-            await fetch(url(`/schedules/${scheduleId}`), { method: "DELETE" });
+            await fetch(schedulesUrl(`/${scheduleId}`), { method: "DELETE" });
          },
          { timeout: 60_000 },
       );

@@ -2404,19 +2404,20 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  /environments/{environmentName}/packages/{packageName}/schedules:
+  /environments/{environmentName}/schedules:
     post:
       tags:
         - schedules
       operationId: create-schedule
       summary: Create a schedule
       description: |
-        Creates a recurring schedule that materializes the package on a cron
-        cadence. An enabled schedule is given a computed nextRunAt; a disabled
-        one is dormant (null nextRunAt) until re-enabled.
+        Creates an environment-scoped recurring schedule that materializes a
+        target package (given by `packageName` in the body) on a cron cadence.
+        An enabled schedule is given a computed nextRunAt; a disabled one is
+        dormant (null nextRunAt) until re-enabled. Rejected with 403 when the
+        publisher config is frozen.
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
       requestBody:
         required: true
         content:
@@ -2432,10 +2433,16 @@ paths:
                 $ref: "#/components/schemas/Schedule"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: A schedule with the same name already exists for the package
+          description: A schedule with the same name already exists in the environment
           content:
             application/json:
               schema:
@@ -2444,11 +2451,10 @@ paths:
       tags:
         - schedules
       operationId: list-schedules
-      summary: List schedules for a package
-      description: Returns the schedules configured for the package.
+      summary: List schedules for an environment
+      description: Returns the schedules configured in the environment.
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
         - name: limit
           in: query
           required: false
@@ -2475,7 +2481,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
-  /environments/{environmentName}/packages/{packageName}/schedules/{scheduleId}:
+  /environments/{environmentName}/schedules/{scheduleId}:
     get:
       tags:
         - schedules
@@ -2483,7 +2489,6 @@ paths:
       summary: Get a specific schedule
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
         - $ref: "#/components/parameters/scheduleId"
       responses:
         "200":
@@ -2501,11 +2506,11 @@ paths:
       summary: Update a schedule
       description: |
         Updates a schedule's fields. nextRunAt is recomputed as a side effect
-        of changing the cron, timezone, or enabled state; a plain rename or
-        action edit leaves the next firing untouched.
+        of changing the cron, timezone, or enabled state; a plain rename,
+        retarget, or action edit leaves the next firing untouched. Rejected
+        with 403 when the publisher config is frozen.
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
         - $ref: "#/components/parameters/scheduleId"
       requestBody:
         required: true
@@ -2522,6 +2527,12 @@ paths:
                 $ref: "#/components/schemas/Schedule"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -2540,10 +2551,10 @@ paths:
         `action` query parameter:
           * `run` - Immediately dispatches the schedule's materialization,
             regardless of cron or enabled state, without shifting nextRunAt.
-            Returns 202 with the started materialization.
+            Returns 202 with the started materialization. Not blocked by a
+            frozen config (running is an operation, not a config edit).
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
         - $ref: "#/components/parameters/scheduleId"
         - name: action
           in: query
@@ -2565,7 +2576,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Package already has an active materialization
+          description: Target package already has an active materialization
           content:
             application/json:
               schema:
@@ -2577,11 +2588,16 @@ paths:
       summary: Delete a schedule
       parameters:
         - $ref: "#/components/parameters/environmentName"
-        - $ref: "#/components/parameters/packageName"
         - $ref: "#/components/parameters/scheduleId"
       responses:
         "204":
           description: Schedule deleted
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -3955,11 +3971,15 @@ components:
       description: Options for creating a schedule
       required:
         - name
+        - packageName
         - cron
       properties:
         name:
           type: string
-          description: Schedule name, unique within the package
+          description: Schedule name, unique within the environment
+        packageName:
+          type: string
+          description: The package this schedule materializes (the action target)
         cron:
           type: string
           description: Cron expression (5-field, or 6-field with a leading seconds
@@ -3981,6 +4001,9 @@ components:
       properties:
         name:
           type: string
+        packageName:
+          type: string
+          description: Retarget the schedule at a different package
         cron:
           type: string
         timezone:
@@ -3992,7 +4015,8 @@ components:
 
     Schedule:
       type: object
-      description: A recurring cron trigger scoped to one (environment, package)
+      description: An environment-scoped recurring cron trigger; packageName is the
+        materialize target
       properties:
         id:
           type: string

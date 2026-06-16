@@ -1780,12 +1780,11 @@ app.delete(
 // ==================== SCHEDULE ROUTES ====================
 
 app.post(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules`,
+   `${API_PREFIX}/environments/:environmentName/schedules`,
    async (req, res) => {
       try {
          const schedule = await scheduleController.createSchedule(
             req.params.environmentName,
-            req.params.packageName,
             req.body || {},
          );
          res.status(201).json(schedule);
@@ -1797,7 +1796,7 @@ app.post(
 );
 
 app.get(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules`,
+   `${API_PREFIX}/environments/:environmentName/schedules`,
    async (req, res) => {
       try {
          const limit = req.query.limit
@@ -1808,7 +1807,6 @@ app.get(
             : undefined;
          const schedules = await scheduleController.listSchedules(
             req.params.environmentName,
-            req.params.packageName,
             { limit, offset },
          );
          res.status(200).json(schedules);
@@ -1820,12 +1818,11 @@ app.get(
 );
 
 app.get(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
    async (req, res) => {
       try {
          const schedule = await scheduleController.getSchedule(
             req.params.environmentName,
-            req.params.packageName,
             req.params.scheduleId,
          );
          res.status(200).json(schedule);
@@ -1837,12 +1834,11 @@ app.get(
 );
 
 app.patch(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
    async (req, res) => {
       try {
          const schedule = await scheduleController.updateSchedule(
             req.params.environmentName,
-            req.params.packageName,
             req.params.scheduleId,
             req.body || {},
          );
@@ -1855,14 +1851,13 @@ app.patch(
 );
 
 app.post(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
    async (req, res) => {
       try {
          const action = req.query.action;
          if (action === "run") {
             const materialization = await scheduleController.runScheduleNow(
                req.params.environmentName,
-               req.params.packageName,
                req.params.scheduleId,
             );
             res.status(202).json(materialization);
@@ -1879,12 +1874,11 @@ app.post(
 );
 
 app.delete(
-   `${API_PREFIX}/environments/:environmentName/packages/:packageName/schedules/:scheduleId`,
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
    async (req, res) => {
       try {
          await scheduleController.deleteSchedule(
             req.params.environmentName,
-            req.params.packageName,
             req.params.scheduleId,
          );
          res.status(204).send();

@@ -123,7 +123,7 @@ export async function initializeSchema(
       created_at TIMESTAMP NOT NULL,
       updated_at TIMESTAMP NOT NULL,
       FOREIGN KEY (environment_id) REFERENCES environments(id),
-      UNIQUE (environment_id, package_name, name)
+      UNIQUE (environment_id, name)
     )
   `);
 
@@ -161,7 +161,10 @@ export async function initializeSchema(
       "CREATE INDEX IF NOT EXISTS idx_build_manifests_environment_package ON build_manifests(environment_id, package_name)",
    );
    await db.run(
-      "CREATE INDEX IF NOT EXISTS idx_schedules_environment_package ON schedules(environment_id, package_name)",
+      "CREATE INDEX IF NOT EXISTS idx_schedules_environment ON schedules(environment_id)",
+   );
+   await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_schedules_package ON schedules(environment_id, package_name)",
    );
    // Supports the scheduler's due-poll: WHERE enabled AND next_run_at <= now.
    await db.run(

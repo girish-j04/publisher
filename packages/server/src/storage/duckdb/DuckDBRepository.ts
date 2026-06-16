@@ -215,10 +215,9 @@ export class DuckDBRepository implements ResourceRepository {
 
    async listSchedules(
       environmentId: string,
-      packageName: string,
       options?: { limit?: number; offset?: number },
    ): Promise<Schedule[]> {
-      return this.scheduleRepo.list(environmentId, packageName, options);
+      return this.scheduleRepo.list(environmentId, options);
    }
 
    async getScheduleById(id: string): Promise<Schedule | null> {
@@ -227,10 +226,9 @@ export class DuckDBRepository implements ResourceRepository {
 
    async getScheduleByName(
       environmentId: string,
-      packageName: string,
       name: string,
    ): Promise<Schedule | null> {
-      return this.scheduleRepo.getByName(environmentId, packageName, name);
+      return this.scheduleRepo.getByName(environmentId, name);
    }
 
    async listDueSchedules(now: Date, limit?: number): Promise<Schedule[]> {

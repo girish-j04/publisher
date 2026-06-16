@@ -10,87 +10,55 @@ import { ScheduleAction } from "../storage/DatabaseInterface";
  * HTTP-facing adapter for {@link ScheduleService}. Its only job is to validate
  * the *shape* of the request body (types of each field) and translate it into
  * the service's typed params. Semantic validation — cron/timezone validity,
- * supported action types, name emptiness — lives in the service so every entry
- * path shares it (see ScheduleService); the controller deliberately does not
- * duplicate it.
+ * supported action types, name emptiness, target-package existence, frozen
+ * config — lives in the service so every entry path shares it; the controller
+ * deliberately does not duplicate it.
+ *
+ * Schedules are environment-scoped, so the addressing is
+ * `(environmentName, scheduleId)`; the materialize target package travels in
+ * the request body, not the URL.
  */
 export class ScheduleController {
    constructor(private scheduleService: ScheduleService) {}
 
    async listSchedules(
       environmentName: string,
-      packageName: string,
       options?: { limit?: number; offset?: number },
    ) {
-      return this.scheduleService.listSchedules(
-         environmentName,
-         packageName,
-         options,
-      );
+      return this.scheduleService.listSchedules(environmentName, options);
    }
 
-   async getSchedule(
-      environmentName: string,
-      packageName: string,
-      scheduleId: string,
-   ) {
-      return this.scheduleService.getSchedule(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+   async getSchedule(environmentName: string, scheduleId: string) {
+      return this.scheduleService.getSchedule(environmentName, scheduleId);
    }
 
    async createSchedule(
       environmentName: string,
-      packageName: string,
       body: Record<string, unknown>,
    ) {
       const params = this.parseCreateBody(body);
-      return this.scheduleService.createSchedule(
-         environmentName,
-         packageName,
-         params,
-      );
+      return this.scheduleService.createSchedule(environmentName, params);
    }
 
    async updateSchedule(
       environmentName: string,
-      packageName: string,
       scheduleId: string,
       body: Record<string, unknown>,
    ) {
       const params = this.parseUpdateBody(body);
       return this.scheduleService.updateSchedule(
          environmentName,
-         packageName,
          scheduleId,
          params,
       );
    }
 
-   async deleteSchedule(
-      environmentName: string,
-      packageName: string,
-      scheduleId: string,
-   ) {
-      return this.scheduleService.deleteSchedule(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+   async deleteSchedule(environmentName: string, scheduleId: string) {
+      return this.scheduleService.deleteSchedule(environmentName, scheduleId);
    }
 
-   async runScheduleNow(
-      environmentName: string,
-      packageName: string,
-      scheduleId: string,
-   ) {
-      return this.scheduleService.runScheduleNow(
-         environmentName,
-         packageName,
-         scheduleId,
-      );
+   async runScheduleNow(environmentName: string, scheduleId: string) {
+      return this.scheduleService.runScheduleNow(environmentName, scheduleId);
    }
 
    // ==================== BODY PARSING ====================
@@ -101,10 +69,19 @@ export class ScheduleController {
       if (typeof body.name !== "string") {
          throw new BadRequestError("name is required and must be a string");
       }
+      if (typeof body.packageName !== "string") {
+         throw new BadRequestError(
+            "packageName is required and must be a string",
+         );
+      }
       if (typeof body.cron !== "string") {
          throw new BadRequestError("cron is required and must be a string");
       }
-      const params: CreateScheduleParams = { name: body.name, cron: body.cron };
+      const params: CreateScheduleParams = {
+         name: body.name,
+         packageName: body.packageName,
+         cron: body.cron,
+      };
       if (body.timezone !== undefined) {
          params.timezone = this.asString(body.timezone, "timezone");
       }
@@ -123,6 +100,9 @@ export class ScheduleController {
       const params: UpdateScheduleParams = {};
       if (body.name !== undefined) {
          params.name = this.asString(body.name, "name");
+      }
+      if (body.packageName !== undefined) {
+         params.packageName = this.asString(body.packageName, "packageName");
       }
       if (body.cron !== undefined) {
          params.cron = this.asString(body.cron, "cron");
