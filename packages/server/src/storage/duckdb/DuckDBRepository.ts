@@ -1,11 +1,14 @@
 import {
    Connection,
+   CreateScheduleInput,
    Environment,
    ManifestEntry,
    Materialization,
    MaterializationStatus,
    Package,
    ResourceRepository,
+   Schedule,
+   UpdateScheduleInput,
 } from "../DatabaseInterface";
 import { ConnectionRepository } from "./ConnectionRepository";
 import { DuckDBConnection } from "./DuckDBConnection";
@@ -13,12 +16,14 @@ import { EnvironmentRepository } from "./EnvironmentRepository";
 import { ManifestRepository } from "./ManifestRepository";
 import { MaterializationRepository } from "./MaterializationRepository";
 import { PackageRepository } from "./PackageRepository";
+import { ScheduleRepository } from "./ScheduleRepository";
 
 export class DuckDBRepository implements ResourceRepository {
    private environmentRepo: EnvironmentRepository;
    private packageRepo: PackageRepository;
    private connectionRepo: ConnectionRepository;
    private materializationRepo: MaterializationRepository;
+   private scheduleRepo: ScheduleRepository;
    private manifestRepo: ManifestRepository;
 
    constructor(public db: DuckDBConnection) {
@@ -26,6 +31,7 @@ export class DuckDBRepository implements ResourceRepository {
       this.packageRepo = new PackageRepository(db);
       this.connectionRepo = new ConnectionRepository(db);
       this.materializationRepo = new MaterializationRepository(db);
+      this.scheduleRepo = new ScheduleRepository(db);
       this.manifestRepo = new ManifestRepository(db);
    }
 
@@ -59,6 +65,7 @@ export class DuckDBRepository implements ResourceRepository {
    async deleteEnvironment(id: string): Promise<void> {
       await this.manifestRepo.deleteEntriesByEnvironmentId(id);
       await this.materializationRepo.deleteByEnvironmentId(id);
+      await this.scheduleRepo.deleteByEnvironmentId(id);
       await this.connectionRepo.deleteConnectionsByEnvironmentId(id);
       await this.packageRepo.deletePackagesByEnvironmentId(id);
       await this.environmentRepo.deleteEnvironment(id);
@@ -105,6 +112,7 @@ export class DuckDBRepository implements ResourceRepository {
             pkg.environmentId,
             pkg.name,
          );
+         await this.scheduleRepo.deleteByPackage(pkg.environmentId, pkg.name);
       }
       await this.packageRepo.deletePackage(id);
    }
@@ -201,6 +209,47 @@ export class DuckDBRepository implements ResourceRepository {
 
    async deleteMaterialization(id: string): Promise<void> {
       return this.materializationRepo.deleteById(id);
+   }
+
+   // ==================== SCHEDULES ====================
+
+   async listSchedules(
+      environmentId: string,
+      packageName: string,
+      options?: { limit?: number; offset?: number },
+   ): Promise<Schedule[]> {
+      return this.scheduleRepo.list(environmentId, packageName, options);
+   }
+
+   async getScheduleById(id: string): Promise<Schedule | null> {
+      return this.scheduleRepo.getById(id);
+   }
+
+   async getScheduleByName(
+      environmentId: string,
+      packageName: string,
+      name: string,
+   ): Promise<Schedule | null> {
+      return this.scheduleRepo.getByName(environmentId, packageName, name);
+   }
+
+   async listDueSchedules(now: Date, limit?: number): Promise<Schedule[]> {
+      return this.scheduleRepo.listDue(now, limit);
+   }
+
+   async createSchedule(input: CreateScheduleInput): Promise<Schedule> {
+      return this.scheduleRepo.create(input);
+   }
+
+   async updateSchedule(
+      id: string,
+      updates: UpdateScheduleInput,
+   ): Promise<Schedule> {
+      return this.scheduleRepo.update(id, updates);
+   }
+
+   async deleteSchedule(id: string): Promise<void> {
+      return this.scheduleRepo.deleteById(id);
    }
 
    // ==================== BUILD MANIFESTS ====================

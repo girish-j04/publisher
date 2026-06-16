@@ -99,6 +99,34 @@ export async function initializeSchema(
     )
   `);
 
+   // Schedules table.
+   //
+   // A schedule is a recurring trigger scoped to (environment, package). The
+   // scheduler ticker selects rows where `enabled` and `next_run_at <= now`,
+   // so those two columns are indexed together. `name` is unique within a
+   // package; the unique index makes a concurrent duplicate-create fail at the
+   // DB layer rather than in a check-then-write window.
+   await db.run(`
+    CREATE TABLE IF NOT EXISTS schedules (
+      id VARCHAR PRIMARY KEY,
+      environment_id VARCHAR NOT NULL,
+      package_name VARCHAR NOT NULL,
+      name VARCHAR NOT NULL,
+      cron VARCHAR NOT NULL,
+      timezone VARCHAR NOT NULL,
+      enabled BOOLEAN NOT NULL,
+      action JSON NOT NULL,
+      next_run_at TIMESTAMP,
+      last_run_at TIMESTAMP,
+      last_run_status VARCHAR,
+      last_materialization_id VARCHAR,
+      created_at TIMESTAMP NOT NULL,
+      updated_at TIMESTAMP NOT NULL,
+      FOREIGN KEY (environment_id) REFERENCES environments(id),
+      UNIQUE (environment_id, package_name, name)
+    )
+  `);
+
    // Build manifests table
    await db.run(`
     CREATE TABLE IF NOT EXISTS build_manifests (
@@ -131,6 +159,13 @@ export async function initializeSchema(
    );
    await db.run(
       "CREATE INDEX IF NOT EXISTS idx_build_manifests_environment_package ON build_manifests(environment_id, package_name)",
+   );
+   await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_schedules_environment_package ON schedules(environment_id, package_name)",
+   );
+   // Supports the scheduler's due-poll: WHERE enabled AND next_run_at <= now.
+   await db.run(
+      "CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at)",
    );
 }
 
@@ -170,6 +205,7 @@ async function dropAllTables(db: DuckDBConnection): Promise<void> {
    const tables = [
       "build_manifests",
       "materializations",
+      "schedules",
       "packages",
       "connections",
       "environments",

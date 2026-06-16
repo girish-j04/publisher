@@ -79,6 +79,29 @@ export interface ResourceRepository {
       },
    ): Promise<Materialization>;
    deleteMaterialization(id: string): Promise<void>;
+
+   // Schedules
+   listSchedules(
+      environmentId: string,
+      packageName: string,
+      options?: { limit?: number; offset?: number },
+   ): Promise<Schedule[]>;
+   getScheduleById(id: string): Promise<Schedule | null>;
+   getScheduleByName(
+      environmentId: string,
+      packageName: string,
+      name: string,
+   ): Promise<Schedule | null>;
+   /**
+    * Schedules eligible to fire at `now`: enabled, with a non-null
+    * `nextRunAt` that is at or before `now`, soonest-first. This is the query
+    * the in-process scheduler ticker polls each tick.
+    */
+   listDueSchedules(now: Date, limit?: number): Promise<Schedule[]>;
+   createSchedule(input: CreateScheduleInput): Promise<Schedule>;
+   updateSchedule(id: string, updates: UpdateScheduleInput): Promise<Schedule>;
+   deleteSchedule(id: string): Promise<void>;
+
    // Build Manifests
    listManifestEntries(
       environmentId: string,
@@ -139,6 +162,65 @@ export interface Materialization {
    metadata: Record<string, unknown> | null;
    createdAt: Date;
    updatedAt: Date;
+}
+
+/**
+ * What a schedule does when it fires. Today the only action is triggering a
+ * package materialization; the discriminated `type` leaves room for future
+ * actions (e.g. a report) without changing the schedule envelope.
+ */
+export interface ScheduleAction {
+   type: "materialize";
+   forceRefresh?: boolean;
+   autoLoadManifest?: boolean;
+}
+
+export type ScheduleRunStatus = "SUCCESS" | "FAILED" | "SKIPPED";
+
+/**
+ * A recurring trigger that fires a {@link ScheduleAction} on a cron cadence,
+ * scoped to a single (environment, package). `nextRunAt` is the authoritative,
+ * DB-stored time the scheduler ticker compares against; the `lastRun*` fields
+ * record the outcome of the most recent firing for run history.
+ */
+export interface Schedule {
+   id: string;
+   environmentId: string;
+   packageName: string;
+   name: string;
+   cron: string;
+   timezone: string;
+   enabled: boolean;
+   action: ScheduleAction;
+   nextRunAt: Date | null;
+   lastRunAt: Date | null;
+   lastRunStatus: ScheduleRunStatus | null;
+   lastMaterializationId: string | null;
+   createdAt: Date;
+   updatedAt: Date;
+}
+
+export interface CreateScheduleInput {
+   environmentId: string;
+   packageName: string;
+   name: string;
+   cron: string;
+   timezone: string;
+   enabled: boolean;
+   action: ScheduleAction;
+   nextRunAt: Date | null;
+}
+
+export interface UpdateScheduleInput {
+   name?: string;
+   cron?: string;
+   timezone?: string;
+   enabled?: boolean;
+   action?: ScheduleAction;
+   nextRunAt?: Date | null;
+   lastRunAt?: Date | null;
+   lastRunStatus?: ScheduleRunStatus | null;
+   lastMaterializationId?: string | null;
 }
 
 export interface ManifestEntry {
