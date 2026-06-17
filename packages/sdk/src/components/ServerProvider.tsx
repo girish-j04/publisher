@@ -19,6 +19,7 @@ import {
    PackagesApi,
    PagesApi,
    PublisherApi,
+   SchedulesApi,
    WatchModeApi,
 } from "../client";
 import { Configuration } from "../client/configuration";
@@ -98,6 +99,7 @@ const getApiClients = (
          axiosInstance,
       ),
       manifests: new ManifestsApi(config, basePath, axiosInstance),
+      schedules: new SchedulesApi(config, basePath, axiosInstance),
       watchMode: new WatchModeApi(config, basePath, axiosInstance),
    };
 };

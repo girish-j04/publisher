@@ -11,6 +11,7 @@ export * from "./Package";
 export * from "./PageViewer";
 export * from "./QueryResult";
 export * from "./RenderedResult";
+export * from "./Schedules";
 export { ServerProvider, useServer } from "./ServerProvider";
 export type { ServerContextValue, ServerProviderProps } from "./ServerProvider";
 export * from "./Workbook";

@@ -34,6 +34,9 @@ const PackagePage = React.lazy(
 const MaterializationsPage = React.lazy(
    () => import("./components/pages/MaterializationsPage/MaterializationsPage"),
 );
+const SchedulesPage = React.lazy(
+   () => import("./components/pages/SchedulesPage/SchedulesPage"),
+);
 const EnvironmentPage = React.lazy(
    () => import("./components/pages/EnvironmentPage/EnvironmentPage"),
 );
@@ -73,6 +76,13 @@ export const createMalloyRouter = (
             {
                path: ":environmentName",
                element: <EnvironmentPage />,
+            },
+            {
+               // Env-scoped (matches the REST shape). Static "schedules"
+               // outranks the ":packageName" route below in react-router, so a
+               // package would only shadow it if literally named "schedules".
+               path: ":environmentName/schedules",
+               element: <SchedulesPage />,
             },
             {
                path: ":environmentName/:packageName",
