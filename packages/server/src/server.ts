@@ -229,7 +229,11 @@ const scheduleController = new ScheduleController(scheduleService);
 // PUBLISHER_SCHEDULER_* value fails loudly at boot (getSchedulerConfig throws);
 // actually started below, after env init, and only when enabled + not under test.
 const schedulerConfig = getSchedulerConfig();
-const scheduleTicker = new ScheduleTicker(scheduleService, {
+// Exported so an end-to-end test can drive a single `tick()` against the real
+// running stack deterministically (the auto-start in the listen callback below
+// stays gated on enabled + non-test, so this export never changes runtime
+// behavior — it only makes the auto-fire path drivable from a test).
+export const scheduleTicker = new ScheduleTicker(scheduleService, {
    intervalMs: schedulerConfig.intervalMs,
 });
 const manifestController = new ManifestController(
