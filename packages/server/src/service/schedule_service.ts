@@ -342,38 +342,52 @@ export class ScheduleService {
       schedule: Schedule,
       now: Date = new Date(),
    ): Promise<void> {
-      // Defensive: the ticker only passes enabled, due rows, but never fire a
-      // disabled schedule if called directly.
-      if (!schedule.enabled) {
+      // Re-read the row by id before acting. The ticker selected `schedule` from
+      // an earlier snapshot (listDueSchedules), and in the gap before it fires a
+      // user may have disabled, retargeted, rescheduled, or deleted it. Acting on
+      // the stale snapshot could dispatch a run the user just cancelled, or send
+      // it to the old target package — so we re-validate against the current row
+      // and use *that* row (not the snapshot) for both the trigger and advance.
+      const fresh = await this.repository.getScheduleById(schedule.id);
+      if (!fresh) {
+         // Deleted between selection and fire — nothing to fire or advance.
+         return;
+      }
+      if (!fresh.enabled) {
+         // Disabled in the gap. listDueSchedules never re-selects a disabled
+         // row, so leave nextRunAt as-is; it fires once if/when re-enabled
+         // (run-once semantics).
+         return;
+      }
+      if (!fresh.nextRunAt || fresh.nextRunAt.getTime() > now.getTime()) {
+         // Rescheduled forward in the gap (e.g. cron/timezone edited, which
+         // recomputes nextRunAt) or no longer scheduled. Its next occurrence is
+         // already in the future, so don't fire now.
          return;
       }
 
       const environment = await this.repository.getEnvironmentById(
-         schedule.environmentId,
+         fresh.environmentId,
       );
       if (!environment) {
          // The environment was deleted out from under the schedule (its
          // cascade should have removed this row). Advance anyway so we don't
          // re-select it every tick, and log so the orphan is visible.
          logger.warn("Scheduler: skipping schedule with missing environment", {
-            scheduleId: schedule.id,
-            environmentId: schedule.environmentId,
+            scheduleId: fresh.id,
+            environmentId: fresh.environmentId,
          });
-         await this.advanceNextRun(schedule, now);
+         await this.advanceNextRun(fresh, now);
          return;
       }
 
       try {
-         await this.triggerMaterialization(
-            environment.name,
-            schedule,
-            "schedule",
-         );
+         await this.triggerMaterialization(environment.name, fresh, "schedule");
       } catch {
          // Outcome already recorded on the schedule by triggerMaterialization;
          // the ticker treats SKIPPED/FAILED as normal and keeps going.
       } finally {
-         await this.advanceNextRun(schedule, now);
+         await this.advanceNextRun(fresh, now);
       }
    }
 

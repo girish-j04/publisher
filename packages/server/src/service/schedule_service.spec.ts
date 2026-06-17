@@ -617,6 +617,9 @@ describe("ScheduleService", () => {
             createdAt: new Date(),
             updatedAt: new Date(),
          });
+         // fireDueSchedule re-reads the row by id before acting; default to the
+         // standard due row. Tests that simulate a mid-flight edit override this.
+         ctx.repository.getScheduleById.resolves(makeSchedule());
       });
 
       /** Pull the updateSchedule call that carried the nextRunAt advance. */
@@ -631,6 +634,7 @@ describe("ScheduleService", () => {
          const schedule = makeSchedule({
             action: { type: "materialize", forceRefresh: true },
          });
+         ctx.repository.getScheduleById.resolves(schedule);
          ctx.materializationService.createMaterialization.resolves(
             makeMaterialization({ id: "mat-9", status: "PENDING" }),
          );
@@ -709,6 +713,7 @@ describe("ScheduleService", () => {
             timezone: "UTC",
             nextRunAt: new Date("2026-03-10T08:00:00.000Z"),
          });
+         ctx.repository.getScheduleById.resolves(schedule);
          ctx.materializationService.createMaterialization.resolves(
             makeMaterialization({ status: "PENDING" }),
          );
@@ -754,6 +759,7 @@ describe("ScheduleService", () => {
 
       it("does nothing for a disabled schedule", async () => {
          const schedule = makeSchedule({ enabled: false });
+         ctx.repository.getScheduleById.resolves(schedule);
 
          await ctx.service.fireDueSchedule(schedule, now);
 
@@ -761,6 +767,80 @@ describe("ScheduleService", () => {
             false,
          );
          expect(ctx.repository.updateSchedule.called).toBe(false);
+      });
+
+      // ---- staleness: the row is re-read by id before firing ----
+
+      it("skips a schedule deleted after it was selected", async () => {
+         // Ticker selected it; the user deleted it before this tick fired.
+         const stale = makeSchedule();
+         ctx.repository.getScheduleById.resolves(null);
+
+         await ctx.service.fireDueSchedule(stale, now);
+
+         expect(ctx.materializationService.createMaterialization.called).toBe(
+            false,
+         );
+         // Nothing to advance — the row is gone.
+         expect(ctx.repository.updateSchedule.called).toBe(false);
+      });
+
+      it("skips a schedule disabled after it was selected", async () => {
+         // The snapshot the ticker holds is still enabled; the current row isn't.
+         const stale = makeSchedule({ enabled: true });
+         ctx.repository.getScheduleById.resolves(
+            makeSchedule({ enabled: false }),
+         );
+
+         await ctx.service.fireDueSchedule(stale, now);
+
+         expect(ctx.materializationService.createMaterialization.called).toBe(
+            false,
+         );
+         expect(ctx.repository.updateSchedule.called).toBe(false);
+      });
+
+      it("skips a schedule rescheduled into the future after selection", async () => {
+         // e.g. the user edited the cron/timezone, which recomputed nextRunAt to
+         // a future instant. The snapshot still looks due; the fresh row doesn't.
+         const stale = makeSchedule();
+         ctx.repository.getScheduleById.resolves(
+            makeSchedule({
+               nextRunAt: new Date("2026-03-10T18:00:00.000Z"), // after now
+            }),
+         );
+
+         await ctx.service.fireDueSchedule(stale, now);
+
+         expect(ctx.materializationService.createMaterialization.called).toBe(
+            false,
+         );
+         expect(ctx.repository.updateSchedule.called).toBe(false);
+      });
+
+      it("dispatches against the fresh target package, not the stale snapshot", async () => {
+         // Retargeted after selection: snapshot points at the old package, the
+         // current row at the new one. The run must hit the new target.
+         const stale = makeSchedule({ packageName: "old-pkg" });
+         ctx.repository.getScheduleById.resolves(
+            makeSchedule({ packageName: "new-pkg" }),
+         );
+         ctx.materializationService.createMaterialization.resolves(
+            makeMaterialization({ status: "PENDING" }),
+         );
+         ctx.materializationService.startMaterialization.resolves(
+            makeMaterialization({ status: "RUNNING" }),
+         );
+
+         await ctx.service.fireDueSchedule(stale, now);
+
+         expect(
+            ctx.materializationService.createMaterialization.calledWith(
+               "my-environment",
+               "new-pkg",
+               sinon.match.any,
+            ),
+         ).toBe(true);
       });
    });
 });
