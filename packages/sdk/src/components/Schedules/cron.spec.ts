@@ -3,6 +3,7 @@ import {
    CRON_PRESETS,
    CUSTOM_FREQUENCY,
    frequencyFor,
+   isValidTimezone,
    previewCron,
 } from "./cron";
 
@@ -65,17 +66,37 @@ describe("previewCron", () => {
       expect(result.description).toBeUndefined();
    });
 
-   it("still describes the cron when the timezone is unknown", () => {
-      // Bad timezone can't yield a next run, but the description must survive.
+   it("errors on an unknown timezone, mirroring the server's 400", () => {
+      // Previously this silently omitted the next run; now a bad zone is a hard
+      // error so the form blocks submit instead of deferring to a server 400.
       const result = previewCron("0 2 * * *", "Not/AZone");
-      expect(result.error).toBeUndefined();
-      expect(result.description).toBeTruthy();
+      expect(result.error).toMatch(/timezone/i);
       expect(result.nextRun).toBeUndefined();
+   });
+
+   it("treats an empty timezone as UTC (no error)", () => {
+      const result = previewCron("0 2 * * *", "");
+      expect(result.error).toBeUndefined();
+      expect(result.nextRun).toBeTruthy();
    });
 
    it("computes a next run for a valid IANA timezone", () => {
       const result = previewCron("0 2 * * *", "America/New_York");
       expect(result.error).toBeUndefined();
       expect(result.nextRun).toBeTruthy();
+   });
+});
+
+describe("isValidTimezone", () => {
+   it("accepts known IANA zones and UTC", () => {
+      expect(isValidTimezone("UTC")).toBe(true);
+      expect(isValidTimezone("America/New_York")).toBe(true);
+   });
+
+   it("rejects unknown zones and empty input", () => {
+      expect(isValidTimezone("Not/AZone")).toBe(false);
+      expect(isValidTimezone("Mars/Phobos")).toBe(false);
+      expect(isValidTimezone("")).toBe(false);
+      expect(isValidTimezone("   ")).toBe(false);
    });
 });

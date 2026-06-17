@@ -157,6 +157,10 @@ export default function Schedules({
       },
       onError(error) {
          setNotificationMessage(error.message);
+         // A run-now conflict (409) still records SKIPPED on the schedule
+         // server-side, so refresh the list to surface the new last-run status
+         // rather than leaving the row stale until a later refetch.
+         invalidateList();
       },
    });
 

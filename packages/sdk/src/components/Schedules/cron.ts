@@ -36,6 +36,23 @@ export interface CronPreview {
 }
 
 /**
+ * Whether `timezone` is a zone the runtime understands. Mirrors the server's
+ * check (`Intl.DateTimeFormat` throws on unknown zones) so the form rejects the
+ * same values the API would 400 on, rather than letting the user submit a bad
+ * zone and discover it server-side.
+ */
+export function isValidTimezone(timezone: string): boolean {
+   const trimmed = timezone.trim();
+   if (!trimmed) return false;
+   try {
+      new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+      return true;
+   } catch {
+      return false;
+   }
+}
+
+/**
  * Plain-English description + next fire time for `cron`, interpreted in
  * `timezone`. Pure/synchronous so the form can render it live as the user
  * types. Mirrors the server's validation (rejects 6-field seconds crons) so the
@@ -58,15 +75,22 @@ export function previewCron(cron: string, timezone: string): CronPreview {
    } catch {
       return { error: "Not a valid cron expression." };
    }
+   // Empty timezone is allowed — it defaults to UTC server-side (see toRequest).
+   // A non-empty but unknown zone is a hard error so the form blocks submit
+   // instead of deferring to a server 400.
+   const tz = timezone.trim() || "UTC";
+   if (!isValidTimezone(tz)) {
+      return {
+         error: `Unknown timezone "${tz}". Use an IANA name like UTC or America/New_York.`,
+      };
+   }
    let nextRun: string | undefined;
    try {
-      const interval = CronExpressionParser.parse(trimmed, {
-         tz: timezone || "UTC",
-      });
+      const interval = CronExpressionParser.parse(trimmed, { tz });
       nextRun = interval.next().toDate().toLocaleString();
    } catch {
-      // Unknown timezone or otherwise uncomputable — keep the description and
-      // just omit the next-run line rather than failing the whole preview.
+      // Cron is valid and tz is known, but the next run was still uncomputable —
+      // keep the description and just omit the next-run line.
    }
    return { description, nextRun };
 }
