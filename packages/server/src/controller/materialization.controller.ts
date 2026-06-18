@@ -64,7 +64,7 @@ export class MaterializationController {
    async listMaterializations(
       environmentName: string,
       packageName: string,
-      options?: { limit?: number; offset?: number },
+      options?: { limit?: number; offset?: number; scheduleId?: string },
    ) {
       return this.materializationService.listMaterializations(
          environmentName,

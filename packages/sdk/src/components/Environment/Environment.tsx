@@ -1,4 +1,5 @@
-import { Box, Container, Stack, Typography } from "@mui/material";
+import ScheduleIcon from "@mui/icons-material/Schedule";
+import { Box, Button, Container, Stack, Typography } from "@mui/material";
 import { useEffect } from "react";
 import { parseResourceUri } from "../../utils/formatting";
 import { useServer } from "../ServerProvider";
@@ -70,6 +71,37 @@ export default function Environment({
 
          <Box sx={{ mb: 5 }}>
             <Connections resourceUri={resourceUri} />
+         </Box>
+
+         <Box sx={{ mb: 5 }}>
+            <Stack
+               direction="row"
+               justifyContent="space-between"
+               alignItems="flex-start"
+               sx={{ mb: 2 }}
+            >
+               <Box>
+                  <Typography
+                     variant="h6"
+                     sx={{ fontWeight: 600, letterSpacing: "-0.025em" }}
+                  >
+                     Schedules
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                     Run package materializations automatically on a cron
+                     cadence
+                  </Typography>
+               </Box>
+               <Button
+                  variant="outlined"
+                  startIcon={<ScheduleIcon />}
+                  onClick={(event: React.MouseEvent) =>
+                     onSelectPackage(`/${environmentName}/schedules`, event)
+                  }
+               >
+                  Manage schedules
+               </Button>
+            </Stack>
          </Box>
 
          <About resourceUri={resourceUri} />

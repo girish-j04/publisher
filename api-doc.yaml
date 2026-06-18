@@ -58,6 +58,8 @@ tags:
     description: Real-time file watching for development workflows
   - name: materializations
     description: Package-level materializations for persisting Malloy sources
+  - name: schedules
+    description: Recurring cron-based triggers that materialize a package on a cadence
   - name: manifests
     description: Build manifest management for tracking materialized source tables
 
@@ -2302,6 +2304,14 @@ paths:
             type: integer
             minimum: 0
           description: Number of materializations to skip
+        - name: scheduleId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Filter to materializations triggered by (or run for) the
+            given schedule id — includes both automatic ticker runs and manual
+            run-now runs of that schedule.
       responses:
         "200":
           description: List of materializations
@@ -2401,6 +2411,203 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+
+  /environments/{environmentName}/schedules:
+    post:
+      tags:
+        - schedules
+      operationId: create-schedule
+      summary: Create a schedule
+      description: |
+        Creates an environment-scoped recurring schedule that materializes a
+        target package (given by `packageName` in the body) on a cron cadence.
+        An enabled schedule is given a computed nextRunAt; a disabled one is
+        dormant (null nextRunAt) until re-enabled. Rejected with 403 when the
+        publisher config is frozen.
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateScheduleRequest"
+      responses:
+        "201":
+          description: Schedule created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: A schedule with the same name already exists in the environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      tags:
+        - schedules
+      operationId: list-schedules
+      summary: List schedules for an environment
+      description: Returns the schedules configured in the environment.
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+          description: Maximum number of schedules to return
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+          description: Number of schedules to skip
+      responses:
+        "200":
+          description: List of schedules
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Schedule"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /environments/{environmentName}/schedules/{scheduleId}:
+    get:
+      tags:
+        - schedules
+      operationId: get-schedule
+      summary: Get a specific schedule
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+        - $ref: "#/components/parameters/scheduleId"
+      responses:
+        "200":
+          description: Schedule details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      tags:
+        - schedules
+      operationId: update-schedule
+      summary: Update a schedule
+      description: |
+        Updates a schedule's fields. nextRunAt is recomputed as a side effect
+        of changing the cron, timezone, or enabled state; a plain rename,
+        retarget, or action edit leaves the next firing untouched. Rejected
+        with 403 when the publisher config is frozen.
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+        - $ref: "#/components/parameters/scheduleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateScheduleRequest"
+      responses:
+        "200":
+          description: Updated schedule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Schedule"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: A schedule with the requested name already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      tags:
+        - schedules
+      operationId: schedule-action
+      summary: Perform an action on a schedule
+      description: |
+        Performs an action on a schedule. The action is specified via the
+        `action` query parameter:
+          * `run` - Immediately dispatches the schedule's materialization,
+            regardless of cron or enabled state, without shifting nextRunAt.
+            Returns 202 with the started materialization. Not blocked by a
+            frozen config (running is an operation, not a config edit).
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+        - $ref: "#/components/parameters/scheduleId"
+        - name: action
+          in: query
+          required: true
+          schema:
+            type: string
+            enum:
+              - run
+          description: Action to perform on the schedule
+      responses:
+        "202":
+          description: Schedule run dispatched (action=run)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Materialization"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Target package already has an active materialization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      tags:
+        - schedules
+      operationId: delete-schedule
+      summary: Delete a schedule
+      parameters:
+        - $ref: "#/components/parameters/environmentName"
+        - $ref: "#/components/parameters/scheduleId"
+      responses:
+        "204":
+          description: Schedule deleted
+        "403":
+          description: Publisher config is frozen
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /environments/{environmentName}/packages/{packageName}/manifest:
     get:
@@ -3739,8 +3946,119 @@ components:
           description: Error message if the materialization failed
         metadata:
           type: [ "object", "null" ]
-          description: Materialization metadata including build options, source counts,
-            and durations
+          description: >-
+            Materialization metadata including build options (forceRefresh,
+            autoLoadManifest), source counts and durations, and trigger
+            attribution: `triggeredBy` ("schedule" for automatic ticker runs,
+            "manual" for direct API or run-now) and, for schedule-originated
+            runs, the originating `scheduleId`.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ScheduleAction:
+      type: object
+      description: What a schedule does when it fires. Today the only action is
+        triggering a package materialization.
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum: [ "materialize" ]
+        forceRefresh:
+          type: boolean
+          description: Forwarded to the materialization; forces a rebuild even if
+            BuildIDs are unchanged
+        autoLoadManifest:
+          type: boolean
+          description: Forwarded to the materialization; reloads the manifest after
+            a successful build
+
+    CreateScheduleRequest:
+      type: object
+      description: Options for creating a schedule
+      required:
+        - name
+        - packageName
+        - cron
+      properties:
+        name:
+          type: string
+          description: Schedule name, unique within the environment
+        packageName:
+          type: string
+          description: The package this schedule materializes (the action target)
+        cron:
+          type: string
+          description: Cron expression (5-field, or 6-field with a leading seconds
+            column)
+        timezone:
+          type: string
+          default: UTC
+          description: IANA timezone the cron is interpreted in
+        enabled:
+          type: boolean
+          default: true
+          description: A disabled schedule is created with a null nextRunAt
+        action:
+          $ref: "#/components/schemas/ScheduleAction"
+
+    UpdateScheduleRequest:
+      type: object
+      description: Partial edit to a schedule; only provided fields change
+      properties:
+        name:
+          type: string
+        packageName:
+          type: string
+          description: Retarget the schedule at a different package
+        cron:
+          type: string
+        timezone:
+          type: string
+        enabled:
+          type: boolean
+        action:
+          $ref: "#/components/schemas/ScheduleAction"
+
+    Schedule:
+      type: object
+      description: An environment-scoped recurring cron trigger; packageName is the
+        materialize target
+      properties:
+        id:
+          type: string
+        environmentId:
+          type: string
+        packageName:
+          type: string
+        name:
+          type: string
+        cron:
+          type: string
+        timezone:
+          type: string
+        enabled:
+          type: boolean
+        action:
+          $ref: "#/components/schemas/ScheduleAction"
+        nextRunAt:
+          type: [ "string", "null" ]
+          format: date-time
+          description: Authoritative time the schedule next fires; null when disabled
+        lastRunAt:
+          type: [ "string", "null" ]
+          format: date-time
+        lastRunStatus:
+          type: [ "string", "null" ]
+          enum: [ "SUCCESS", "FAILED", "SKIPPED", null ]
+          description: Outcome of the most recent dispatch
+        lastMaterializationId:
+          type: [ "string", "null" ]
         createdAt:
           type: string
           format: date-time
@@ -3789,5 +4107,12 @@ components:
       in: path
       required: true
       description: ID of the materialization
+      schema:
+        type: string
+    scheduleId:
+      name: scheduleId
+      in: path
+      required: true
+      description: ID of the schedule
       schema:
         type: string

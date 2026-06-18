@@ -28,6 +28,10 @@ export function internalErrorToHttpError(error: Error) {
       return httpError(404, error.message);
    } else if (error instanceof MaterializationConflictError) {
       return httpError(409, error.message);
+   } else if (error instanceof ScheduleNotFoundError) {
+      return httpError(404, error.message);
+   } else if (error instanceof ScheduleConflictError) {
+      return httpError(409, error.message);
    } else if (error instanceof InvalidStateTransitionError) {
       return httpError(409, error.message);
    } else if (error instanceof ServiceUnavailableError) {
@@ -141,6 +145,30 @@ export class MaterializationConflictError extends Error {
 }
 
 export class InvalidStateTransitionError extends Error {
+   constructor(message: string) {
+      super(message);
+   }
+}
+
+/**
+ * Thrown when a schedule cannot be found for the requested
+ * (environment, package). Mapped to HTTP 404. The lookup is scoped, so a
+ * schedule that exists under a different package reads as "not found" here —
+ * mirrors {@link MaterializationNotFoundError}.
+ */
+export class ScheduleNotFoundError extends Error {
+   constructor(message: string) {
+      super(message);
+   }
+}
+
+/**
+ * Thrown when a schedule name collides with an existing one in the same
+ * (environment, package). Mapped to HTTP 409. Wraps the storage layer's
+ * `DuplicateScheduleNameError` so callers above the service don't depend on a
+ * DuckDB-specific error type.
+ */
+export class ScheduleConflictError extends Error {
    constructor(message: string) {
       super(message);
    }

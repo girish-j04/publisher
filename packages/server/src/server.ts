@@ -34,17 +34,20 @@ import {
 } from "./instrumentation";
 import { logger, loggerMiddleware } from "./logger";
 
-import { getMemoryGovernorConfig } from "./config";
+import { getMemoryGovernorConfig, getSchedulerConfig } from "./config";
 import { setFilterDeprecationHeaders } from "./filter_deprecation";
 import { checkHeapConfiguration } from "./heap_check";
 import { queryConcurrency } from "./query_concurrency";
 import { ManifestController } from "./controller/manifest.controller";
 import { MaterializationController } from "./controller/materialization.controller";
+import { ScheduleController } from "./controller/schedule.controller";
 import { initializeMcpServer } from "./mcp/server";
 import { registerLegacyRoutes } from "./server-old";
 import { EnvironmentStore } from "./service/environment_store";
 import { ManifestService } from "./service/manifest_service";
 import { MaterializationService } from "./service/materialization_service";
+import { ScheduleService } from "./service/schedule_service";
+import { ScheduleTicker } from "./service/schedule_ticker";
 import { normalizeQueryArray } from "./query_param_utils";
 import { PackageMemoryGovernor } from "./service/package_memory_governor";
 import { assertSafePackageName, safeJoinUnderRoot } from "./path_safety";
@@ -217,6 +220,22 @@ const materializationService = new MaterializationService(
 const materializationController = new MaterializationController(
    materializationService,
 );
+const scheduleService = new ScheduleService(
+   environmentStore,
+   materializationService,
+);
+const scheduleController = new ScheduleController(scheduleService);
+// In-process scheduler ticker (F5). Constructed eagerly so a malformed
+// PUBLISHER_SCHEDULER_* value fails loudly at boot (getSchedulerConfig throws);
+// actually started below, after env init, and only when enabled + not under test.
+const schedulerConfig = getSchedulerConfig();
+// Exported so an end-to-end test can drive a single `tick()` against the real
+// running stack deterministically (the auto-start in the listen callback below
+// stays gated on enabled + non-test, so this export never changes runtime
+// behavior — it only makes the auto-fire path drivable from a test).
+export const scheduleTicker = new ScheduleTicker(scheduleService, {
+   intervalMs: schedulerConfig.intervalMs,
+});
 const manifestController = new ManifestController(
    environmentStore,
    manifestService,
@@ -1675,10 +1694,14 @@ app.get(
          const offset = req.query.offset
             ? parseInt(req.query.offset as string, 10)
             : undefined;
+         const scheduleId =
+            typeof req.query.scheduleId === "string"
+               ? req.query.scheduleId
+               : undefined;
          const builds = await materializationController.listMaterializations(
             req.params.environmentName,
             req.params.packageName,
-            { limit, offset },
+            { limit, offset, scheduleId },
          );
          res.status(200).json(builds);
       } catch (error) {
@@ -1761,6 +1784,118 @@ app.delete(
             req.params.environmentName,
             req.params.packageName,
             req.params.materializationId,
+         );
+         res.status(204).send();
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+// ==================== SCHEDULE ROUTES ====================
+
+app.post(
+   `${API_PREFIX}/environments/:environmentName/schedules`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.createSchedule(
+            req.params.environmentName,
+            req.body || {},
+         );
+         res.status(201).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.get(
+   `${API_PREFIX}/environments/:environmentName/schedules`,
+   async (req, res) => {
+      try {
+         const limit = req.query.limit
+            ? parseInt(req.query.limit as string, 10)
+            : undefined;
+         const offset = req.query.offset
+            ? parseInt(req.query.offset as string, 10)
+            : undefined;
+         const schedules = await scheduleController.listSchedules(
+            req.params.environmentName,
+            { limit, offset },
+         );
+         res.status(200).json(schedules);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.get(
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.getSchedule(
+            req.params.environmentName,
+            req.params.scheduleId,
+         );
+         res.status(200).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.patch(
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const schedule = await scheduleController.updateSchedule(
+            req.params.environmentName,
+            req.params.scheduleId,
+            req.body || {},
+         );
+         res.status(200).json(schedule);
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.post(
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         const action = req.query.action;
+         if (action === "run") {
+            const materialization = await scheduleController.runScheduleNow(
+               req.params.environmentName,
+               req.params.scheduleId,
+            );
+            res.status(202).json(materialization);
+         } else {
+            throw new BadRequestError(
+               `Unsupported action '${String(action ?? "")}'. Expected 'run'.`,
+            );
+         }
+      } catch (error) {
+         const { json, status } = internalErrorToHttpError(error as Error);
+         res.status(status).json(json);
+      }
+   },
+);
+
+app.delete(
+   `${API_PREFIX}/environments/:environmentName/schedules/:scheduleId`,
+   async (req, res) => {
+      try {
+         await scheduleController.deleteSchedule(
+            req.params.environmentName,
+            req.params.scheduleId,
          );
          res.status(204).send();
       } catch (error) {
@@ -1903,6 +2038,25 @@ mainServer.listen(PUBLISHER_PORT, PUBLISHER_HOST, async () => {
    // EnvironmentStore in-place path (see `loadEnvironmentIntoDisk`), so the
    // chokidar watcher will see edits to your source repo and fan them out
    // to any connected SSE clients.
+   // Start the schedule ticker once env initialization has settled (the DB
+   // schema must exist before the first poll). Disabled under NODE_ENV=test so
+   // the unit/E2E suites — which import this module — stay deterministic and
+   // drive the ticker directly. The kill switch (PUBLISHER_SCHEDULER_ENABLED)
+   // keeps extra replicas passive in the single-worker design.
+   if (schedulerConfig.enabled && process.env.NODE_ENV !== "test") {
+      try {
+         await environmentStore.finishedInitialization;
+         scheduleTicker.start();
+      } catch (error) {
+         logger.error("Failed to start schedule ticker", { error });
+      }
+   } else {
+      logger.info("Schedule ticker not started", {
+         enabled: schedulerConfig.enabled,
+         nodeEnv: process.env.NODE_ENV,
+      });
+   }
+
    const watchEnvList = (process.env.PUBLISHER_WATCH || "")
       .split(",")
       .map((s) => s.trim())

@@ -44,11 +44,20 @@ export class MaterializationRepository {
    async list(
       environmentId: string,
       packageName: string,
-      options?: { limit?: number; offset?: number },
+      options?: { limit?: number; offset?: number; scheduleId?: string },
    ): Promise<Materialization[]> {
       let sql =
-         "SELECT * FROM materializations WHERE environment_id = ? AND package_name = ? ORDER BY created_at DESC";
+         "SELECT * FROM materializations WHERE environment_id = ? AND package_name = ?";
       const params: unknown[] = [environmentId, packageName];
+      // Run-history attribution filter (F6): match the scheduleId stored in the
+      // JSON metadata. Rows without the key (legacy or non-schedule runs)
+      // extract NULL and are excluded. Applied before LIMIT/OFFSET so paging a
+      // filtered history is correct.
+      if (options?.scheduleId !== undefined) {
+         sql += " AND json_extract_string(metadata, '$.scheduleId') = ?";
+         params.push(options.scheduleId);
+      }
+      sql += " ORDER BY created_at DESC";
       if (options?.limit !== undefined) {
          sql += " LIMIT ?";
          params.push(options.limit);
