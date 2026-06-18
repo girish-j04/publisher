@@ -1,10 +1,14 @@
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
+import RefreshIcon from "@mui/icons-material/Refresh";
 import {
    Box,
+   CircularProgress,
    Container,
+   IconButton,
    Link,
    Snackbar,
    Stack,
+   Tooltip,
    Typography,
 } from "@mui/material";
 import { useQueryClient } from "@tanstack/react-query";
@@ -268,14 +272,36 @@ export default function Schedules({
                      cadence.
                   </Typography>
                </Box>
-               {mutable && (
-                  <ScheduleFormDialog
-                     mode="create"
-                     packageNames={packageNames}
-                     isSubmitting={createSchedule.isPending}
-                     onSubmit={(values) => createSchedule.mutateAsync(values)}
-                  />
-               )}
+               <Stack direction="row" spacing={1} alignItems="center">
+                  {/* Manual refresh: the ticker fires schedules server-side, but
+                      the list isn't polled, so an automatic fire only shows after
+                      a refetch. This avoids a full browser reload. */}
+                  <Tooltip title="Refresh">
+                     <span>
+                        <IconButton
+                           onClick={() => invalidateList()}
+                           disabled={listQuery.isFetching}
+                           aria-label="Refresh schedules"
+                        >
+                           {listQuery.isFetching ? (
+                              <CircularProgress size={20} />
+                           ) : (
+                              <RefreshIcon />
+                           )}
+                        </IconButton>
+                     </span>
+                  </Tooltip>
+                  {mutable && (
+                     <ScheduleFormDialog
+                        mode="create"
+                        packageNames={packageNames}
+                        isSubmitting={createSchedule.isPending}
+                        onSubmit={(values) =>
+                           createSchedule.mutateAsync(values)
+                        }
+                     />
+                  )}
+               </Stack>
             </Stack>
          </Box>
 
